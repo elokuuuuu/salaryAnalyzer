@@ -1,0 +1,35 @@
+
+# Claude Code - Settings and local configuration
+.claude/settings.local.json
+.claude/settings.json
+
+# IDE
+.idea/
+
+# Claude Code - Installed skills, knowledge, and scripts
+# These are managed by @codihaus/claude-skills package
+.claude/skills/
+.claude/knowledge/
+.claude/scripts/
+
+# Environment files
+.env
+*.env.local
+
+ # Cookie 和密钥
+data/cookies_*.pkl
+data/cookies_*.json
+data/deepseek_config.txt
+data/edge_profile/
+
+  # 生成的报告（体积大，可选）
+data/薪资分析报告_*.docx
+data/薪资分析报告_*.pdf
+data/*.png
+
+  # Python
+__pycache__/
+*.pyc
+
+  # 大二进制文件
+msedgedriver.exe
