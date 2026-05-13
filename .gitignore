@@ -1,7 +1,9 @@
 
 # Claude Code - Settings and local configuration
+.claude
 .claude/settings.local.json
 .claude/settings.json
+claude.md
 
 # IDE
 .idea/

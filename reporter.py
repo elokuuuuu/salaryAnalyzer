@@ -134,7 +134,7 @@ def generate_all_charts(df: pd.DataFrame) -> dict:
     if df.empty:
         return charts
 
-    for dim in ["experience", "education", "location"]:
+    for dim in ["experience", "education", "company_scale", "location"]:
         if dim in df.columns and df[dim].nunique() > 1:
             p = generate_bar_chart(df, dim)
             if p:
@@ -142,6 +142,8 @@ def generate_all_charts(df: pd.DataFrame) -> dict:
 
     charts["boxplot_exp"] = generate_boxplot_chart(df, "experience")
     charts["boxplot_edu"] = generate_boxplot_chart(df, "education")
+    if "company_scale" in df.columns and df["company_scale"].nunique() > 1:
+        charts["boxplot_scale"] = generate_boxplot_chart(df, "company_scale")
     charts["distribution"] = generate_distribution_chart(df)
     return charts
 
@@ -195,7 +197,8 @@ def export_to_docx(df: pd.DataFrame, summary: dict, charts: dict, output_path: O
     doc.add_heading("三、多维度薪资分析", 1)
 
     for dim_key, dim_label in [("by_experience", "按经验水平"), ("by_education", "按学历"),
-                                ("by_title", "按岗位"), ("supply_demand", "供需分析")]:
+                                ("by_scale", "按公司规模"), ("by_title", "按岗位"),
+                                ("supply_demand", "供需分析")]:
         if dim_key == "supply_demand":
             doc.add_heading(f"2.{['一','二','三','四'][['by_experience','by_education','by_title','supply_demand'].index(dim_key)]} {dim_label}", 2)
             sd = summary.get(dim_key, [])
@@ -339,7 +342,8 @@ def export_to_pdf(df: pd.DataFrame, summary: dict, charts: dict, output_path: Op
 
     # 数据表
     story.append(Paragraph("四、分维度统计", cn_heading))
-    for dim_key, dim_label in [("by_experience", "按经验"), ("by_education", "按学历"), ("by_title", "按岗位(TOP10)")]:
+    for dim_key, dim_label in [("by_experience", "按经验"), ("by_education", "按学历"),
+                                ("by_scale", "按公司规模"), ("by_title", "按岗位(TOP10)")]:
         stats_list = summary.get(dim_key, [])
         if not stats_list:
             continue

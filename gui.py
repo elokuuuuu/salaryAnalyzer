@@ -12,7 +12,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from models import SearchConfig
-from config import INDUSTRIES, REGIONS, EXPERIENCE_LEVELS, EDUCATION_LEVELS
+from config import (INDUSTRIES, REGIONS, EXPERIENCE_LEVELS, EDUCATION_LEVELS,
+                    JOB_TYPES, COMPANY_SCALES)
 from scraper import scrape_jobs, start_login, finish_login, cancel_login
 from analyzer import (
     jobs_to_dataframe, clean_salary_data, percentile_analysis,
@@ -336,6 +337,39 @@ class SalaryInsightApp:
         _section_label(sf, "学历要求")
         self.edu_chips = ChipGroup(sf, EDUCATION_LEVELS)
 
+        # 求职类型
+        _section_label(sf, "求职类型")
+        self.jobtype_chips = ChipGroup(sf, tuple(JOB_TYPES))
+
+        # 公司规模
+        _section_label(sf, "公司规模")
+        self.scale_chips = ChipGroup(sf, tuple(COMPANY_SCALES))
+
+        # 抓取平台
+        _section_label(sf, "抓取平台")
+        pf = tk.Frame(sf, bg=T.DARK)
+        pf.pack(fill=tk.X, padx=14, pady=(0, 6))
+        self.use_boss_var = tk.BooleanVar(value=True)
+        self.use_zhaopin_var = tk.BooleanVar(value=True)
+        for var, text in [(self.use_boss_var, "BOSS直聘"), (self.use_zhaopin_var, "智联招聘")]:
+            cb = tk.Checkbutton(pf, text=text, variable=var,
+                               font=FONT_S, bg=T.DARK, fg=T.GREY,
+                               selectcolor=T.DARK, activebackground=T.DARK,
+                               activeforeground=T.CYAN, relief=tk.FLAT)
+            cb.pack(side=tk.LEFT, padx=(0, 12))
+
+        # 校准数据开关
+        row = _input_row(sf)
+        self.use_mock_var = tk.BooleanVar(value=True)
+        cb_mock = tk.Checkbutton(row, text="数据不足时启用校准模拟数据",
+                                 variable=self.use_mock_var,
+                                 font=FONT_S, bg=T.CARD, fg=T.GREY,
+                                 selectcolor=T.CARD,
+                                 activebackground=T.CARD,
+                                 activeforeground=T.CYAN,
+                                 relief=tk.FLAT)
+        cb_mock.pack(anchor=tk.W, padx=6, pady=6)
+
         # 页数
         _section_label(sf, "最大抓取页数")
         row = _input_row(sf)
@@ -380,26 +414,19 @@ class SalaryInsightApp:
                  bg=T.DARK).pack(anchor=tk.W, padx=14, pady=(0, 4))
 
         st_frame = tk.Frame(sf, bg=T.DARK)
-        st_frame.pack(fill=tk.X, padx=14, pady=(2, 8))
+        st_frame.pack(fill=tk.X, padx=14, pady=(2, 6))
         self._build_login_status(st_frame)
 
-        # 登录按钮
-        btn_row = tk.Frame(sf, bg=T.DARK)
-        btn_row.pack(fill=tk.X, padx=14, pady=(0, 2))
-        self.login_boss_btn = _mk_btn(btn_row, "登录 BOSS", T.CYAN, FONT_S, 8, 3,
-                                      lambda: self._start_login("boss"))
-        self.login_boss_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
-        self.login_zp_btn = _mk_btn(btn_row, "登录 智联", T.CYAN, FONT_S, 8, 3,
-                                     lambda: self._start_login("zhaopin"))
-        self.login_zp_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
-
         _mk_btn(sf, "—  清除登录状态  —", T.RED, FONT_XS, 6, 2,
-                command=self._clear_login).pack(fill=tk.X, padx=14, pady=(4, 16))
+                command=self._clear_login).pack(fill=tk.X, padx=14, pady=(2, 16))
 
     def _build_login_status(self, parent):
         self._login_labels = {}
-        for name, ok in [("BOSS直聘", boss_has_cookies()),
-                         ("智联招聘", cookie_exists("zhaopin"))]:
+        self._login_btns = {}
+        for name, ok, login_cmd in [
+            ("BOSS直聘", boss_has_cookies(), lambda: self._start_login("boss")),
+            ("智联招聘", cookie_exists("zhaopin"), lambda: self._start_login("zhaopin")),
+        ]:
             row = tk.Frame(parent, bg=T.DARK)
             row.pack(fill=tk.X, pady=1)
             dot = tk.Label(row, text="●" if ok else "○", font=("Consolas", 10),
@@ -410,8 +437,12 @@ class SalaryInsightApp:
             nl.pack(side=tk.LEFT)
             sl = tk.Label(row, text="在线" if ok else "离线", font=FONT_XS,
                           fg=T.GREEN if ok else T.MUTED, bg=T.DARK)
-            sl.pack(side=tk.RIGHT)
+            sl.pack(side=tk.LEFT, padx=(8, 0))
+            btn = _mk_btn(row, "登录" if not ok else "刷新", T.CYAN, FONT_XS, 6, 2,
+                          command=login_cmd)
+            btn.pack(side=tk.RIGHT)
             self._login_labels[name] = (dot, nl, sl)
+            self._login_btns[name] = btn
 
     # ============ 右侧内容 ============
 
@@ -514,15 +545,15 @@ class SalaryInsightApp:
         self._build_help(help_tab)
 
     def _build_table(self):
-        cols = ("title", "company", "location", "salary_avg",
+        cols = ("title", "company", "company_scale", "location", "salary_avg",
                 "experience", "education", "source")
         self.tree = ttk.Treeview(self.table_container, columns=cols,
                                  show="headings", height=10)
         cfg = [
-            ("title", "岗位名称", 210), ("company", "公司", 170),
-            ("location", "地区", 80), ("salary_avg", "均薪(K)", 80),
-            ("experience", "经验", 80), ("education", "学历", 60),
-            ("source", "来源", 90),
+            ("title", "岗位名称", 190), ("company", "公司", 140),
+            ("company_scale", "规模", 80), ("location", "地区", 70),
+            ("salary_avg", "均薪(K)", 70), ("experience", "经验", 70),
+            ("education", "学历", 60), ("source", "来源", 80),
         ]
         for cid, ctxt, cw in cfg:
             self.tree.heading(cid, text=ctxt)
@@ -613,12 +644,15 @@ class SalaryInsightApp:
                 nl.configure(fg=T.WHITE if ok else T.MUTED)
                 sl.configure(text="在线" if ok else "离线",
                              fg=T.GREEN if ok else T.MUTED)
+            btn = self._login_btns.get(name)
+            if btn:
+                btn.configure(text="刷新" if ok else "登录")
 
     def _start_login(self, site: str):
         is_boss = (site == "boss")
         label = "BOSS直聘" if is_boss else "智联招聘"
-        self.login_boss_btn.configure(fg=T.MUTED)
-        self.login_zp_btn.configure(fg=T.MUTED)
+        for btn in self._login_btns.values():
+            btn.configure(fg=T.MUTED)
         self.status_var.set(f"启动 {label} 登录...")
 
         def _run():
@@ -673,8 +707,8 @@ class SalaryInsightApp:
 
         self.root.wait_window(dlg)
 
-        self.login_boss_btn.configure(fg=T.CYAN)
-        self.login_zp_btn.configure(fg=T.CYAN)
+        for btn in self._login_btns.values():
+            btn.configure(fg=T.CYAN)
 
         if result["done"]:
             self.status_var.set(f"验证 {label} 登录状态...")
@@ -697,8 +731,8 @@ class SalaryInsightApp:
             self._refresh_login_status()
 
     def _on_login_fail(self, site: str, reason: str):
-        self.login_boss_btn.configure(fg=T.CYAN)
-        self.login_zp_btn.configure(fg=T.CYAN)
+        for btn in self._login_btns.values():
+            btn.configure(fg=T.CYAN)
         self._refresh_login_status()
         self.status_var.set(f"登录失败: {reason}")
         messagebox.showerror("登录失败", reason)
@@ -918,13 +952,23 @@ class SalaryInsightApp:
             messagebox.showwarning("提示", "正在抓取中，请稍后...")
             return
 
+        platforms = []
+        if self.use_boss_var.get():
+            platforms.append("boss")
+        if self.use_zhaopin_var.get():
+            platforms.append("zhaopin")
+
         config = SearchConfig(
             keywords=self.keyword_var.get().strip(),
             industry=self.industry_var.get(),
             region=self.region_var.get(),
             experience_levels=self.exp_chips.selected(),
             education_levels=self.edu_chips.selected(),
+            job_type=self.jobtype_chips.selected()[0] if self.jobtype_chips.selected() else "",
+            company_scale=self.scale_chips.selected()[0] if self.scale_chips.selected() else "",
             max_pages=self.pages_var.get(),
+            platforms=tuple(platforms),
+            use_mock=self.use_mock_var.get(),
         )
 
         self._refresh_login_status()
@@ -1007,6 +1051,11 @@ class SalaryInsightApp:
             parts = [f"{s.dimension_value}: {s.mean}K" for s in by_edu]
             lines.append("    按学历  —  " + "  │  ".join(parts))
 
+        by_scale = self.summary.get("by_scale", [])
+        if by_scale:
+            parts = [f"{s.dimension_value}: {s.mean}K" for s in by_scale]
+            lines.append("    按规模  —  " + "  │  ".join(parts))
+
         self.summary_text.set("\n".join(lines))
 
     def _update_chart(self):
@@ -1015,6 +1064,7 @@ class SalaryInsightApp:
 
         chart_path = (self.charts.get("bar_experience") or
                       self.charts.get("bar_education") or
+                      self.charts.get("bar_company_scale") or
                       self.charts.get("bar_location") or
                       self.charts.get("distribution") or
                       self.charts.get("boxplot_exp"))
@@ -1054,6 +1104,7 @@ class SalaryInsightApp:
             self.tree.insert("", tk.END, values=(
                 row.get("title", ""),
                 row.get("company", ""),
+                row.get("company_scale", ""),
                 row.get("location", ""),
                 f'{row.get("salary_avg", 0):.1f}',
                 row.get("experience", ""),

@@ -327,6 +327,7 @@ class SeleniumZhaopinScraper:
                     title=title, company=company, location=config.region,
                     salary_min=salary_min, salary_max=salary_max,
                     experience=experience, education=education,
+                    company_scale="",
                     industry=config.industry, source="zhaopin",
                 ))
             except Exception:
@@ -411,7 +412,13 @@ class MockDataGenerator:
         companies = get_company_names(industry)
         exp_levels = list(config.experience_levels) if config.experience_levels else EXPERIENCE_LEVELS
         edu_levels = list(config.education_levels) if config.education_levels else EDUCATION_LEVELS
-        tier_labels = list(COMPANY_TIERS.keys())
+        tier_label_scale = [
+            ("头部企业", "10000人以上"),
+            ("中大型企业", "1000-9999人"),
+            ("成长型企业", "100-499人"),
+            ("初创/小型", "0-20人"),
+        ]
+        tier_labels = [t[0] for t in tier_label_scale]
         tier_weights = [0.15, 0.35, 0.30, 0.20]
 
         for _ in range(count):
@@ -423,6 +430,7 @@ class MockDataGenerator:
             tier_mult = COMPANY_TIERS.get(tier_label, 1.0)
             exp_mult = EXPERIENCE_MULTIPLIER.get(exp, 1.0)
             edu_mult = EDUCATION_MULTIPLIER.get(edu, 1.0)
+            scale_label = dict(tier_label_scale).get(tier_label, "")
 
             p25, p50, p75 = get_salary_range(industry, title)
             center = p50 * city_mult * exp_mult * edu_mult * tier_mult
@@ -437,6 +445,7 @@ class MockDataGenerator:
                 title=title, company=company, location=region,
                 salary_min=low, salary_max=high,
                 experience=exp, education=edu,
+                company_scale=scale_label,
                 industry=industry, source="calibrated",
             ))
 
@@ -453,24 +462,27 @@ def scrape_jobs(config: SearchConfig) -> list[JobListing]:
     抓取入口：
     1. BOSS直聘 DrissionPage + API（需登录Cookie）
     2. 智联招聘 Selenium 真实抓取（需登录Cookie）
-    3. 校准数据降级补充
+    3. 校准数据降级补充（可选）
     """
     all_jobs = []
+    platforms = set(config.platforms)
     logger.info("=" * 40)
+    logger.info("抓取平台: %s, 校准数据兜底: %s", platforms, config.use_mock)
 
     # BOSS直聘 API抓取
-    logger.info("BOSS直聘API抓取...")
-    try:
-        from boss_scraper import BossSpider
-        boss = BossSpider()
-        boss_jobs = boss.search(config)
-        all_jobs.extend(boss_jobs)
-        logger.info("BOSS直聘共抓取 %d 条", len(boss_jobs))
-    except Exception as e:
-        logger.warning("BOSS直聘抓取失败: %s", e)
+    if "boss" in platforms:
+        logger.info("BOSS直聘API抓取...")
+        try:
+            from boss_scraper import BossSpider
+            boss = BossSpider()
+            boss_jobs = boss.search(config)
+            all_jobs.extend(boss_jobs)
+            logger.info("BOSS直聘共抓取 %d 条", len(boss_jobs))
+        except Exception as e:
+            logger.warning("BOSS直聘抓取失败: %s", e)
 
     # 智联Selenium抓取
-    if len(all_jobs) < 60:
+    if "zhaopin" in platforms:
         logger.info("智联招聘Selenium抓取...")
         try:
             zp = SeleniumZhaopinScraper()
@@ -480,20 +492,16 @@ def scrape_jobs(config: SearchConfig) -> list[JobListing]:
         except Exception as e:
             logger.warning("智联Selenium抓取失败: %s", e)
 
-    # 校准数据补充
-    real_count = len(all_jobs)
-    if real_count == 0:
-        logger.warning("未获取到真实数据，请检查登录状态")
-        # 如果BOSS有cookie但没数据，尝试智联
-        if len(all_jobs) == 0:
-            logger.info("尝试智联招聘...")
-            try:
-                zp = SeleniumZhaopinScraper()
-                zp_jobs = zp.search(config)
-                all_jobs.extend(zp_jobs)
-                logger.info("智联共抓取 %d 条", len(zp_jobs))
-            except Exception as e:
-                logger.warning("智联Selenium抓取失败: %s", e)
+    # 校准数据兜底（仅在启用且真实数据不足时）
+    if config.use_mock and len(all_jobs) == 0:
+        logger.info("真实数据为空，启用校准模拟数据...")
+        try:
+            mock_gen = MockDataGenerator()
+            mock_jobs = mock_gen.generate(config, count=200)
+            all_jobs.extend(mock_jobs)
+            logger.info("生成校准模拟数据 %d 条", len(mock_jobs))
+        except Exception as e:
+            logger.warning("校准数据生成失败: %s", e)
 
     logger.info("最终数据总量: %d 条", len(all_jobs))
     logger.info("=" * 40)

@@ -38,11 +38,21 @@ EDGE_PATH = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 
 # BOSS直聘经验/学历参数编码
 BOSS_EXP_CODES = {
-    "经验不限": "", "应届生": "101", "1-3年": "103",
-    "3-5年": "104", "5-10年": "105", "10年以上": "106",
+    "经验不限": "101", "在校生": "108", "应届生": "102",
+    "1年以内": "103", "1-3年": "104", "3-5年": "105",
+    "5-10年": "106", "10年以上": "107",
 }
 BOSS_DEGREE_CODES = {
-    "学历不限": "", "大专": "201", "本科": "202", "硕士": "203", "博士": "204",
+    "学历不限": "", "初中及以下": "209", "中专/中技": "208",
+    "高中": "206", "大专": "202", "本科": "204", "硕士": "205", "博士": "203",
+}
+BOSS_SCALE_CODES = {
+    "不限": "", "0-20人": "301", "20-99人": "302",
+    "100-499人": "303", "500-999人": "304",
+    "1000-9999人": "305", "10000人以上": "306",
+}
+BOSS_JOBTYPE_CODES = {
+    "不限": "", "全职": "1901", "实习": "1902", "兼职": "1903",
 }
 
 
@@ -167,21 +177,28 @@ class BossSpider:
         query = config.keywords or " ".join(get_job_titles(config.industry)[:2])
         city_code = CITY_CODES.get(config.region, "100010000")
 
-        # 计算经验/学历API参数（多选时取第一个，平台API通常只支持单个值）
+        # 计算筛选API参数（多选时逗号拼接，全部选中时不传参）
         exp_code = ""
-        if config.experience_levels:
+        if config.experience_levels and len(config.experience_levels) < len(EXPERIENCE_LEVELS):
             codes = [BOSS_EXP_CODES.get(l, "") for l in config.experience_levels]
             codes = [c for c in codes if c]
-            exp_code = codes[0] if codes else ""
+            exp_code = ",".join(codes) if codes else ""
         degree_code = ""
-        if config.education_levels:
+        if config.education_levels and len(config.education_levels) < len(EDUCATION_LEVELS):
             codes = [BOSS_DEGREE_CODES.get(l, "") for l in config.education_levels]
             codes = [c for c in codes if c]
-            degree_code = codes[0] if codes else ""
+            degree_code = ",".join(codes) if codes else ""
+        job_type_code = ""
+        if config.job_type:
+            job_type_code = BOSS_JOBTYPE_CODES.get(config.job_type, "")
+        scale_code = ""
+        if config.company_scale:
+            scale_code = BOSS_SCALE_CODES.get(config.company_scale, "")
 
         for page in range(1, min(config.max_pages + 1, 5)):
             time.sleep(random.uniform(2, 4))
-            result = self._api_call(query, city_code, page, exp_code, degree_code)
+            result = self._api_call(query, city_code, page, exp_code, degree_code,
+                                    job_type_code, scale_code)
             if result is None:
                 break
             if result.get("code") != 0:
@@ -206,10 +223,12 @@ class BossSpider:
                     exp = _map_boss_field(exp_desc, EXPERIENCE_LEVELS, "经验不限")
                     edu = _map_boss_field(edu_desc, EDUCATION_LEVELS, "学历不限")
 
+                    scale_name = item.get("brandScaleName", "") or ""
                     jobs.append(JobListing(
                         title=title, company=company, location=config.region,
                         salary_min=smin, salary_max=smax,
                         experience=exp, education=edu,
+                        company_scale=scale_name,
                         industry=config.industry, source="boss_zhipin",
                     ))
                 except Exception:
@@ -222,7 +241,8 @@ class BossSpider:
         return jobs
 
     def _api_call(self, query: str, city: str, page: int,
-                  experience: str = "", degree: str = "") -> dict | None:
+                  experience: str = "", degree: str = "",
+                  job_type: str = "", scale: str = "") -> dict | None:
         """用raw socket POST调用BOSS搜索API"""
         cookie_str = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
         params = [('page', str(page)), ('pageSize', '30'), ('city', city),
@@ -231,6 +251,10 @@ class BossSpider:
             params.append(('experience', experience))
         if degree:
             params.append(('degree', degree))
+        if job_type:
+            params.append(('jobType', job_type))
+        if scale:
+            params.append(('scale', scale))
         body = '&'.join(f'{quote(str(k))}={quote(str(v))}'
                         for k, v in params)
         encoded_query = quote(query)

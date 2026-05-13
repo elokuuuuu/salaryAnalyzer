@@ -13,7 +13,8 @@ def jobs_to_dataframe(jobs: list[JobListing]) -> pd.DataFrame:
         "title": j.title, "company": j.company, "location": j.location,
         "salary_min": j.salary_min, "salary_max": j.salary_max,
         "salary_avg": j.salary_avg, "experience": j.experience,
-        "education": j.education, "industry": j.industry, "source": j.source,
+        "education": j.education, "company_scale": j.company_scale,
+        "industry": j.industry, "source": j.source,
     } for j in jobs]
     df = pd.DataFrame(records)
     if df.empty:
@@ -96,6 +97,7 @@ def trend_comparison(df: pd.DataFrame, config: SearchConfig) -> dict:
         "overall": percentile_analysis(df),
         "by_experience": analyze_by_dimension(df, "experience"),
         "by_education": analyze_by_dimension(df, "education"),
+        "by_scale": analyze_by_dimension(df, "company_scale"),
         "by_title": analyze_by_dimension(df, "title")[:15],
         "supply_demand": supply_demand_analysis(df),
         "summary_text": "",
