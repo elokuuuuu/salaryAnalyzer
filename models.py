@@ -52,6 +52,11 @@ class SearchConfig:
     education_levels: tuple = ()          # 学历要求
     job_type: str = ""                    # 求职类型 (全职/兼职/实习)
     company_scale: str = ""               # 公司规模
+    salary_min: float = 0.0               # 薪资下限(K)
+    salary_max: float = 0.0               # 薪资上限(K)
+    financing_stage: str = ""             # 融资阶段
+    position_codes: str = ""              # BOSS岗位编码（逗号分隔）
+    industry_code: str = ""               # BOSS公司行业编码（从行业选择器选定）
     max_pages: int = 5                    # 最大抓取页数
     platforms: tuple = ("boss", "zhaopin")  # 抓取平台
     use_mock: bool = True                 # 是否启用校准数据兜底

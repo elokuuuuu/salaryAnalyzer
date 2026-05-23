@@ -11,6 +11,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from models import JobListing, SearchConfig
+from boss_scraper import _salary_in_range
 from config import (
     USER_AGENTS, REQUEST_TIMEOUT, REQUEST_DELAY_MIN, REQUEST_DELAY_MAX,
     MAX_RETRIES, CITY_SALARY_MULTIPLIER,
@@ -502,6 +503,14 @@ def scrape_jobs(config: SearchConfig) -> list[JobListing]:
             logger.info("生成校准模拟数据 %d 条", len(mock_jobs))
         except Exception as e:
             logger.warning("校准数据生成失败: %s", e)
+
+    # 本地薪资二次筛选（对全部来源生效）
+    if config.salary_min > 0 or config.salary_max > 0:
+        before = len(all_jobs)
+        all_jobs = [j for j in all_jobs
+                    if _salary_in_range(j, config.salary_min, config.salary_max)]
+        logger.info("薪资筛选: %d → %d 条 (%.0f–%.0fK)", before, len(all_jobs),
+                    config.salary_min, config.salary_max)
 
     logger.info("最终数据总量: %d 条", len(all_jobs))
     logger.info("=" * 40)

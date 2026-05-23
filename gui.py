@@ -12,8 +12,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from models import SearchConfig
-from config import (INDUSTRIES, REGIONS, EXPERIENCE_LEVELS, EDUCATION_LEVELS,
-                    JOB_TYPES, COMPANY_SCALES)
+from config import (EXPERIENCE_LEVELS, EDUCATION_LEVELS,
+                    JOB_TYPES, COMPANY_SCALES, FINANCING_STAGES)
 from scraper import scrape_jobs, start_login, finish_login, cancel_login
 from analyzer import (
     jobs_to_dataframe, clean_salary_data, percentile_analysis,
@@ -25,7 +25,10 @@ from reporter import (
 )
 from cookies import exists as cookie_exists
 from ai_analyzer import analyze as ai_analyze, has_api_key, save_api_key, load_config
-from boss_scraper import boss_login, boss_finish_login, boss_cancel_login, boss_has_cookies
+from boss_scraper import (boss_login, boss_finish_login, boss_cancel_login,
+                          boss_has_cookies, get_all_city_names,
+                          get_city_pinyin_key, HOT_CITIES,
+                          get_position_hierarchy, get_industry_hierarchy)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -60,6 +63,14 @@ FONT_B = ("Microsoft YaHei", 10, "bold")
 FONT_H = ("Microsoft YaHei", 12, "bold")
 FONT_T = ("Microsoft YaHei", 14, "bold")
 FONT_MONO = ("Consolas", 10)
+
+
+def _safe_float(s: str) -> float:
+    """安全转为float，空/非法输入返回0"""
+    try:
+        return float(str(s).strip())
+    except (ValueError, TypeError):
+        return 0.0
 
 
 def _export_csv(df, output_path: str) -> str:
@@ -296,20 +307,26 @@ class SalaryInsightApp:
         tk.Label(sf, text="PARAMETERS", font=("Consolas", 8), fg=T.MUTED,
                  bg=T.DARK).pack(anchor=tk.W, padx=14, pady=(0, 10))
 
-        # 行业
-        _section_label(sf, "行业选择")
+        # 公司行业
+        _section_label(sf, "公司行业（可选）")
         row = _input_row(sf)
-        self.industry_var = tk.StringVar(value=INDUSTRIES[0])
-        ttk.Combobox(row, textvariable=self.industry_var,
-                     values=INDUSTRIES, state="readonly",
-                     font=FONT).pack(fill=tk.X, padx=8, pady=6)
+        self.industry_var = tk.StringVar(value="不限")
+        self.industry_btn = tk.Label(row, text="互联网/IT ▸", font=FONT_S,
+                                     fg=T.CYAN, bg=T.CARD, cursor="hand2",
+                                     padx=8, pady=6)
+        self.industry_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, pady=4)
+        self.industry_btn.bind("<Button-1>", lambda e: self._show_industry_picker())
+        self._selected_industry_code: str = ""  # 默认不限
+        self._selected_industry_name: str = "不限"
 
         # 地区
         _section_label(sf, "目标地区")
         row = _input_row(sf)
-        self.region_var = tk.StringVar(value=REGIONS[0])
+        self._city_list = get_all_city_names()
+        hot_cities = [c for c in HOT_CITIES if c in self._city_list]
+        self.region_var = tk.StringVar(value=hot_cities[0] if hot_cities else "全国")
         cb = ttk.Combobox(row, textvariable=self.region_var,
-                          values=REGIONS, state="readonly", font=FONT)
+                          values=hot_cities, state="readonly", font=FONT)
         cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 4), pady=6)
         tk.Label(row, text="更多 ▸", font=FONT_XS, fg=T.CYAN, bg=T.CARD,
                  cursor="hand2", padx=8, pady=6).pack(side=tk.LEFT, padx=(0, 8))
@@ -329,6 +346,17 @@ class SalaryInsightApp:
         e.bind("<FocusOut>",
                lambda ev: ev.widget.configure(bg=T.CARD))
 
+        # 岗位分类选择
+        _section_label(sf, "岗位分类（可选）")
+        row = _input_row(sf)
+        self.position_var = tk.StringVar(value="")
+        self.position_btn = tk.Label(row, text="选择岗位分类 ▸", font=FONT_S,
+                                     fg=T.CYAN, bg=T.CARD, cursor="hand2",
+                                     padx=8, pady=6)
+        self.position_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, pady=4)
+        self.position_btn.bind("<Button-1>", lambda e: self._show_position_picker())
+        self._selected_position_codes: list = []  # 存储选中的position codes
+
         # 经验
         _section_label(sf, "经验要求")
         self.exp_chips = ChipGroup(sf, EXPERIENCE_LEVELS)
@@ -344,6 +372,42 @@ class SalaryInsightApp:
         # 公司规模
         _section_label(sf, "公司规模")
         self.scale_chips = ChipGroup(sf, tuple(COMPANY_SCALES))
+
+        # 薪资范围（精确区间 K/月）
+        _section_label(sf, "薪资范围（K/月）")
+        row = _input_row(sf)
+        self.salary_enabled_var = tk.BooleanVar(value=False)
+        self._salary_cb = tk.Checkbutton(
+            row, text="启用", variable=self.salary_enabled_var,
+            command=self._toggle_salary_inputs,
+            font=FONT_XS, bg=T.CARD, fg=T.GREY,
+            selectcolor=T.CARD, activebackground=T.CARD,
+            activeforeground=T.CYAN, relief=tk.FLAT)
+        self._salary_cb.pack(side=tk.LEFT, padx=(8, 6), pady=6)
+        tk.Label(row, text="最小", font=FONT_XS, fg=T.MUTED, bg=T.CARD).pack(
+            side=tk.LEFT, padx=(2, 4), pady=6)
+        self.salary_min_var = tk.StringVar(value="")
+        self._salary_min_entry = tk.Entry(
+            row, textvariable=self.salary_min_var, font=FONT,
+            width=5, bg=T.CARD, fg=T.WHITE, insertbackground=T.CYAN,
+            relief=tk.FLAT, bd=0, highlightthickness=0, state=tk.DISABLED)
+        self._salary_min_entry.pack(side=tk.LEFT, ipady=2)
+        tk.Label(row, text="—", font=FONT_XS, fg=T.MUTED, bg=T.CARD).pack(
+            side=tk.LEFT, padx=2, pady=6)
+        tk.Label(row, text="最大", font=FONT_XS, fg=T.MUTED, bg=T.CARD).pack(
+            side=tk.LEFT, padx=2, pady=6)
+        self.salary_max_var = tk.StringVar(value="")
+        self._salary_max_entry = tk.Entry(
+            row, textvariable=self.salary_max_var, font=FONT,
+            width=5, bg=T.CARD, fg=T.WHITE, insertbackground=T.CYAN,
+            relief=tk.FLAT, bd=0, highlightthickness=0, state=tk.DISABLED)
+        self._salary_max_entry.pack(side=tk.LEFT, ipady=2)
+        tk.Label(row, text="K", font=FONT_XS, fg=T.MUTED, bg=T.CARD).pack(
+            side=tk.LEFT, padx=2, pady=6)
+
+        # 融资阶段
+        _section_label(sf, "融资阶段")
+        self.stage_chips = ChipGroup(sf, tuple(FINANCING_STAGES))
 
         # 抓取平台
         _section_label(sf, "抓取平台")
@@ -740,7 +804,7 @@ class SalaryInsightApp:
     def _show_city_picker(self):
         dlg = tk.Toplevel(self.root)
         dlg.title("选择城市")
-        dlg.geometry("640x560")
+        dlg.geometry("680x580")
         dlg.resizable(False, False)
         dlg.transient(self.root)
         dlg.grab_set()
@@ -754,75 +818,13 @@ class SalaryInsightApp:
         tk.Label(hdr, textvariable=sv, font=FONT_H, bg=T.DARK,
                  fg=T.CYAN).pack(side=tk.LEFT, padx=6)
 
-        all_cities = [
-            "全国", "北京", "上海", "广州", "深圳", "杭州", "成都", "武汉",
-            "南京", "西安", "长沙", "苏州", "重庆", "天津", "郑州", "东莞",
-            "合肥", "厦门", "宁波", "青岛", "大连", "济南", "福州", "无锡",
-            "佛山", "沈阳", "昆明", "南宁", "贵阳", "海口", "石家庄", "太原",
-            "哈尔滨", "长春", "南昌", "兰州", "珠海", "常州", "温州",
-            "鞍山", "安庆", "安阳", "安康", "安顺",
-            "包头", "保定", "宝鸡", "北海", "蚌埠", "本溪", "滨州", "亳州",
-            "沧州", "长治", "潮州", "滁州", "赤峰",
-            "大庆", "大同", "丹东", "德阳", "德州", "东营", "达州", "大理",
-            "抚顺", "阜阳",
-            "桂林", "赣州", "广元", "贵港",
-            "邯郸", "衡阳", "惠州", "湖州", "淮安",
-            "呼和浩特", "河源", "菏泽", "黄石", "黄冈",
-            "吉林", "济宁", "嘉兴", "江门", "金华", "荆州", "九江", "揭阳",
-            "开封",
-            "廊坊", "连云港", "临沂", "柳州", "洛阳", "泸州", "六安", "拉萨",
-            "茂名", "绵阳", "马鞍山", "梅州",
-            "南通", "南充", "宁德",
-            "秦皇岛", "齐齐哈尔", "泉州", "清远",
-            "日照",
-            "汕头", "三亚",
-            "唐山", "泰安", "台州", "泰州",
-            "乌鲁木齐", "威海", "芜湖", "潍坊",
-            "西宁", "咸阳", "徐州", "襄阳", "湘潭",
-            "扬州", "烟台", "宜昌", "岳阳",
-            "中山", "镇江", "肇庆", "淄博", "湛江",
-        ]
+        all_cities = get_all_city_names()
 
-        hot = ["全国", "北京", "上海", "广州", "深圳", "杭州", "成都",
-               "武汉", "南京", "西安", "长沙", "苏州", "重庆", "天津"]
-
-        pinyin = {
-            "鞍": "A", "安": "A", "包": "B", "保": "B", "宝": "B", "北": "B",
-            "蚌": "B", "本": "B", "滨": "B", "亳": "B", "沧": "C", "长": "C",
-            "常": "C", "潮": "C", "成": "C", "滁": "C", "赤": "C", "重": "C",
-            "大": "D", "丹": "D", "德": "D", "东": "D", "达": "D",
-            "佛": "F", "福": "F", "抚": "F", "阜": "F",
-            "广": "G", "桂": "G", "贵": "G", "赣": "G",
-            "哈": "H", "海": "H", "邯": "H", "杭": "H", "合": "H", "衡": "H",
-            "惠": "H", "湖": "H", "淮": "H", "呼": "H", "河": "H", "菏": "H",
-            "黄": "H", "济": "J", "吉": "J", "嘉": "J", "江": "J", "金": "J",
-            "荆": "J", "九": "J", "揭": "J",
-            "昆": "K", "开": "K",
-            "兰": "L", "廊": "L", "连": "L", "临": "L", "柳": "L", "洛": "L",
-            "泸": "L", "六": "L", "拉": "L",
-            "茂": "M", "绵": "M", "马": "M", "梅": "M",
-            "南": "N", "宁": "N",
-            "青": "Q", "秦": "Q", "齐": "Q", "泉": "Q", "清": "Q",
-            "日": "R", "上": "S", "深": "S", "沈": "S", "石": "S", "苏": "S",
-            "汕": "S", "三": "S", "太": "T", "唐": "T", "天": "T", "泰": "T",
-            "台": "T", "温": "W", "武": "W", "无": "W", "乌": "W", "威": "W",
-            "芜": "W", "潍": "W", "西": "X", "厦": "X", "咸": "X", "徐": "X",
-            "襄": "X", "湘": "X", "银": "Y", "扬": "Y", "烟": "Y", "宜": "Y",
-            "岳": "Y", "郑": "Z", "珠": "Z", "中": "Z", "镇": "Z", "肇": "Z",
-            "淄": "Z", "湛": "Z",
-        }
-
-        def _init(city):
-            if city in ["全国"]:
-                return "A"
-            return pinyin.get(city[0],
-                              chr(ord(city[0]) if ord(city[0]) < 128 else 65))
-
+        # 按拼音首字母分组（全部城市，含热门）
         letter_grp = {}
-        for city in sorted(set(all_cities)):
-            if city in hot:
-                continue
-            letter_grp.setdefault(_init(city), []).append(city)
+        for city in all_cities:
+            key = get_city_pinyin_key(city)
+            letter_grp.setdefault(key, []).append(city)
 
         tab_letters = {
             "ABCDE": ["A", "B", "C", "D", "E"],
@@ -835,12 +837,7 @@ class SalaryInsightApp:
         nb = ttk.Notebook(dlg)
         nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
-        # 热门城市 tab
-        hot_tab = tk.Frame(nb, bg=T.DARK)
-        nb.add(hot_tab, text="  热门  ")
-        self._city_grid(hot_tab, hot, sv)
-
-        # 拼音字母 tabs
+        # 拼音字母 tabs（包含全部城市，热门城市在A和S组中优先排序）
         for tn, letters in tab_letters.items():
             lt = tk.Frame(nb, bg=T.DARK)
             nb.add(lt, text=f"  {tn}  ")
@@ -868,10 +865,10 @@ class SalaryInsightApp:
                          bg=T.DARK, fg=T.CYAN).pack(anchor=tk.W, padx=14, pady=(10, 4))
                 cg = tk.Frame(sf2, bg=T.DARK)
                 cg.pack(fill=tk.X, padx=10, pady=(0, 6))
-                for idx, city in enumerate(sorted(cities)):
+                for idx, city in enumerate(sorted(cities, key=lambda n: (0 if n in HOT_CITIES else 1, n))):
                     is_sel = city == sv.get()
-                    bg_c = T.CYAN if is_sel else T.CARD
-                    fg_c = T.BASE if is_sel else T.GREY
+                    bg_c = "#eff6ff" if is_sel else T.CARD
+                    fg_c = "#3b82f6" if is_sel else T.GREY
                     btn = tk.Label(cg, text=city, font=FONT_XS,
                                    bg=bg_c, fg=fg_c, padx=9, pady=4,
                                    cursor="hand2", relief=tk.FLAT)
@@ -881,10 +878,12 @@ class SalaryInsightApp:
                              lambda e, c=city: sv.set(c))
                     btn.bind("<Enter>",
                              lambda e, b=btn, s=is_sel: b.configure(
-                                 bg="#00e5ff" if not s else T.CYAN))
+                                 bg="#dbeafe" if not s else "#eff6ff",
+                                 fg="#3b82f6"))
                     btn.bind("<Leave>",
                              lambda e, b=btn, s=is_sel: b.configure(
-                                 bg=T.CYAN if s else T.CARD))
+                                 bg="#eff6ff" if s else T.CARD,
+                                 fg="#3b82f6" if s else T.GREY))
                 for i in range(5):
                     cg.grid_columnconfigure(i, weight=1)
 
@@ -912,27 +911,345 @@ class SalaryInsightApp:
         btn_no.bind("<Enter>", lambda e: btn_no.configure(bg=T.HOVER))
         btn_no.bind("<Leave>", lambda e: btn_no.configure(bg=T.CARD))
 
-    def _city_grid(self, parent, cities, sv):
-        wrap = tk.Frame(parent, bg=T.DARK)
-        wrap.pack(fill=tk.BOTH, expand=True, padx=16, pady=16)
-        for idx, city in enumerate(cities):
-            is_sel = city == sv.get()
-            bg_c = T.CYAN if is_sel else T.CARD
-            fg_c = T.BASE if is_sel else T.WHITE
-            btn = tk.Label(wrap, text=city, font=FONT_B,
-                           bg=bg_c, fg=fg_c, padx=16, pady=10,
-                           cursor="hand2", relief=tk.FLAT)
-            btn.grid(row=idx // 4, column=idx % 4, padx=5, pady=5, sticky="nsew")
-            btn.bind("<Button-1>", lambda e, c=city: sv.set(c))
-            btn.bind("<Enter>",
-                     lambda e, b=btn, s=is_sel: b.configure(
-                         bg="#00e5ff" if not s else T.CYAN, fg="#ffffff"))
-            btn.bind("<Leave>",
-                     lambda e, b=btn, s=is_sel: b.configure(
-                         bg=T.CYAN if s else T.CARD,
-                         fg="#ffffff" if s else T.WHITE))
-        for i in range(4):
-            wrap.grid_columnconfigure(i, weight=1)
+    def _show_position_picker(self):
+        """岗位分类选择弹窗 — 按行业分类层级树展示，支持多选"""
+        hierarchy = get_position_hierarchy()
+        if not hierarchy:
+            messagebox.showinfo("提示", "岗位数据未加载，请检查api/cityForPosition.json.txt")
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("选择岗位分类")
+        dlg.geometry("780x580")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.configure(bg=T.DARK)
+
+        hdr = tk.Frame(dlg, bg=T.DARK)
+        hdr.pack(fill=tk.X, padx=16, pady=(10, 6))
+        selected_label = tk.StringVar(value="未选择岗位")
+        tk.Label(hdr, text="已选：", font=FONT, bg=T.DARK,
+                 fg=T.MUTED).pack(side=tk.LEFT)
+        tk.Label(hdr, textvariable=selected_label, font=FONT_B, bg=T.DARK,
+                 fg=T.CYAN, wraplength=500).pack(side=tk.LEFT, padx=6)
+
+        # 选中的position codes
+        sel_codes: dict = {}  # code → name
+        sel_btns: dict = {}   # code → button widget
+
+        # 主内容区: 左侧行业分类tab, 右侧岗位列表
+        main = tk.Frame(dlg, bg=T.DARK)
+        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
+        main.grid_columnconfigure(1, weight=1)
+        main.grid_rowconfigure(0, weight=1)
+
+        # 左侧分类列表
+        left = tk.Frame(main, bg=T.DARK, width=200)
+        left.grid(row=0, column=0, sticky="ns")
+        left.pack_propagate(False)
+        cv_left = tk.Canvas(left, bg=T.DARK, highlightthickness=0, width=195)
+        cv_left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sf_left = tk.Frame(cv_left, bg=T.DARK)
+        cv_left.create_window((0, 0), window=sf_left, anchor="nw")
+        sf_left.bind("<Configure>", lambda e: cv_left.configure(scrollregion=cv_left.bbox("all")))
+
+        # 右侧岗位区
+        right = tk.Frame(main, bg=T.DARK)
+        right.grid(row=0, column=1, sticky="nsew")
+        cv_right = tk.Canvas(right, bg=T.DARK, highlightthickness=0)
+        cv_right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb_right = tk.Scrollbar(right, orient=tk.VERTICAL, command=cv_right.yview)
+        sb_right.pack(side=tk.RIGHT, fill=tk.Y)
+        sf_right = tk.Frame(cv_right, bg=T.DARK)
+        wid_right = cv_right.create_window((0, 0), window=sf_right, anchor="nw")
+        sf_right.bind("<Configure>", lambda e: cv_right.configure(scrollregion=cv_right.bbox("all")))
+        cv_right.configure(yscrollcommand=sb_right.set)
+        cv_right.bind("<Configure>", lambda e: cv_right.itemconfig(wid_right, width=e.width))
+
+        def _mw_l(e, c=cv_left):
+            c.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        def _mw_r(e, c=cv_right):
+            c.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        cv_left.bind("<Enter>", lambda e: cv_left.bind_all("<MouseWheel>", _mw_l))
+        cv_left.bind("<Leave>", lambda e: cv_left.unbind_all("<MouseWheel>"))
+        cv_right.bind("<Enter>", lambda e: cv_right.bind_all("<MouseWheel>", _mw_r))
+        cv_right.bind("<Leave>", lambda e: cv_right.unbind_all("<MouseWheel>"))
+
+        def _show_category(cat):
+            """在右侧显示该分类下的岗位树"""
+            for w in sf_right.winfo_children():
+                w.destroy()
+            for sub in cat.get("subs", []):
+                sub_name = sub["name"]
+                tk.Label(sf_right, text=sub_name, font=("Microsoft YaHei", 10, "bold"),
+                         bg=T.DARK, fg=T.AMBER, anchor=tk.W, padx=14).pack(
+                    fill=tk.X, pady=(10, 2))
+                cg = tk.Frame(sf_right, bg=T.DARK)
+                cg.pack(fill=tk.X, padx=8, pady=(0, 4))
+                row_idx = 0
+                for pos in sub.get("positions", []):
+                    code = pos["code"]
+                    name = pos["name"]
+                    is_sel = code in sel_codes
+                    bg_c = "#eff6ff" if is_sel else T.CARD
+                    fg_c = "#3b82f6" if is_sel else T.GREY
+                    btn = tk.Label(cg, text=name, font=FONT_XS,
+                                   bg=bg_c, fg=fg_c,
+                                   padx=8, pady=3, cursor="hand2", relief=tk.FLAT)
+                    btn.grid(row=row_idx // 4, column=row_idx % 4, padx=2, pady=2,
+                             sticky="nsew")
+                    btn.bind("<Button-1>", lambda e, c=code, n=name, b=None:
+                             _toggle_pos(c, n))
+                    sel_btns[code] = btn
+                    row_idx += 1
+                for i in range(4):
+                    cg.grid_columnconfigure(i, weight=1)
+
+        def _toggle_pos(code, name):
+            if code in sel_codes:
+                del sel_codes[code]
+            else:
+                sel_codes[code] = name
+            # 更新选中标签
+            if sel_codes:
+                names = list(sel_codes.values())[:8]
+                selected_label.set("、".join(names) + (f" ...共{len(sel_codes)}个" if len(sel_codes) > 8 else ""))
+            else:
+                selected_label.set("未选择岗位")
+            # 刷新当前分类视图
+            for ci in sf_left.winfo_children():
+                if isinstance(ci, tk.Label) and ci.cget("fg") == T.CYAN:
+                    cat_name = ci.cget("text").replace("  ", "").strip()
+                    for cat in hierarchy:
+                        if cat["name"] == cat_name:
+                            _show_category(cat)
+                            break
+
+        # 构建左侧分类列表
+        for cat in hierarchy:
+            cat_name = cat["name"]
+            lbl = tk.Label(sf_left, text=f"  {cat_name}", font=FONT_S,
+                          bg=T.DARK, fg=T.GREY, anchor=tk.W, padx=14, pady=5,
+                          cursor="hand2")
+            lbl.pack(fill=tk.X)
+            lbl.bind("<Button-1>", lambda e, c=cat, l=lbl: _select_cat(c, l))
+            lbl.bind("<Enter>", lambda e, l=lbl: l.configure(bg=T.HOVER) if l.cget("fg") != T.CYAN else None)
+            lbl.bind("<Leave>", lambda e, l=lbl: l.configure(bg=T.DARK) if l.cget("fg") != T.CYAN else None)
+
+        def _select_cat(cat, lbl):
+            for w in sf_left.winfo_children():
+                if isinstance(w, tk.Label):
+                    w.configure(bg=T.DARK, fg=T.GREY)
+            lbl.configure(bg="#eff6ff", fg="#3b82f6")
+            _show_category(cat)
+
+        # 默认选中第一个分类
+        if hierarchy:
+            first_lbl = sf_left.winfo_children()[0]
+            if isinstance(first_lbl, tk.Label):
+                _select_cat(hierarchy[0], first_lbl)
+
+        def confirm():
+            self._selected_position_codes = list(sel_codes.keys())
+            if self._selected_position_codes:
+                names = [sel_codes.get(c, c) for c in self._selected_position_codes[:5]]
+                self.position_btn.configure(
+                    text="、".join(names) + (f" ...共{len(self._selected_position_codes)}个"
+                                             if len(self._selected_position_codes) > 5 else ""),
+                    fg=T.CYAN)
+            else:
+                self.position_btn.configure(text="选择岗位分类 ▸", fg=T.GREY)
+            dlg.destroy()
+
+        bf = tk.Frame(dlg, bg=T.DARK)
+        bf.pack(pady=(0, 10))
+        btn_ok = tk.Label(bf, text="确认选择", font=("Microsoft YaHei", 10, "bold"),
+                          bg=T.CYAN, fg="#ffffff", padx=22, pady=6,
+                          cursor="hand2", relief=tk.FLAT)
+        btn_ok.pack(side=tk.LEFT, padx=5)
+        btn_ok.bind("<Button-1>", lambda e: confirm())
+        btn_ok.bind("<Enter>", lambda e: btn_ok.configure(bg="#00e5ff"))
+        btn_ok.bind("<Leave>", lambda e: btn_ok.configure(bg=T.CYAN))
+
+        btn_clr = tk.Label(bf, text="清除选择", font=FONT, bg=T.CARD, fg=T.RED,
+                           padx=14, pady=6, cursor="hand2", relief=tk.FLAT)
+        btn_clr.pack(side=tk.LEFT, padx=5)
+        btn_clr.bind("<Button-1>", lambda e: [sel_codes.clear(),
+                                               selected_label.set("未选择岗位"),
+                                               confirm()])
+
+        btn_no = tk.Label(bf, text="取消", font=FONT, bg=T.CARD, fg=T.GREY,
+                          padx=18, pady=6, cursor="hand2", relief=tk.FLAT)
+        btn_no.pack(side=tk.LEFT, padx=5)
+        btn_no.bind("<Button-1>", lambda e: dlg.destroy())
+        btn_no.bind("<Enter>", lambda e: btn_no.configure(bg=T.HOVER))
+        btn_no.bind("<Leave>", lambda e: btn_no.configure(bg=T.CARD))
+
+    def _show_industry_picker(self):
+        """公司行业选择弹窗 — 二级层级：行业大类 → 子行业"""
+        hierarchy = get_industry_hierarchy()
+        if not hierarchy:
+            messagebox.showinfo("提示", "行业数据未加载，请检查api/industry.txt")
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("选择公司行业")
+        dlg.geometry("620x500")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.configure(bg=T.DARK)
+
+        hdr = tk.Frame(dlg, bg=T.DARK)
+        hdr.pack(fill=tk.X, padx=16, pady=(10, 6))
+        tk.Label(hdr, text="当前行业：", font=FONT, bg=T.DARK,
+                 fg=T.MUTED).pack(side=tk.LEFT)
+        sel_var = tk.StringVar(value=self._selected_industry_name)
+        tk.Label(hdr, textvariable=sel_var, font=FONT_H, bg=T.DARK,
+                 fg=T.CYAN).pack(side=tk.LEFT, padx=6)
+
+        # 主内容：左侧大类，右侧子行业
+        main = tk.Frame(dlg, bg=T.DARK)
+        main.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
+        main.grid_columnconfigure(1, weight=1)
+        main.grid_rowconfigure(0, weight=1)
+
+        left = tk.Frame(main, bg=T.DARK, width=210)
+        left.grid(row=0, column=0, sticky="ns")
+        left.pack_propagate(False)
+        cv_l = tk.Canvas(left, bg=T.DARK, highlightthickness=0, width=205)
+        cv_l.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sf_l = tk.Frame(cv_l, bg=T.DARK)
+        cv_l.create_window((0, 0), window=sf_l, anchor="nw")
+        sf_l.bind("<Configure>", lambda e: cv_l.configure(scrollregion=cv_l.bbox("all")))
+
+        right = tk.Frame(main, bg=T.DARK)
+        right.grid(row=0, column=1, sticky="nsew")
+        cv_r = tk.Canvas(right, bg=T.DARK, highlightthickness=0)
+        cv_r.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        cv_r.bind("<Configure>", lambda e: cv_r.itemconfig(wid_r, width=e.width))
+        sf_r = tk.Frame(cv_r, bg=T.DARK)
+        wid_r = cv_r.create_window((0, 0), window=sf_r, anchor="nw")
+        sf_r.bind("<Configure>", lambda e: cv_r.configure(scrollregion=cv_r.bbox("all")))
+
+        def _mw_l(e, c=cv_l):
+            c.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        cv_l.bind("<Enter>", lambda e: cv_l.bind_all("<MouseWheel>", _mw_l))
+        cv_l.bind("<Leave>", lambda e: cv_l.unbind_all("<MouseWheel>"))
+
+        def _show_subs(cat):
+            for w in sf_r.winfo_children():
+                w.destroy()
+            subs = cat.get("subs", [])
+            cg = tk.Frame(sf_r, bg=T.DARK)
+            cg.pack(fill=tk.X, padx=14, pady=12)
+            for idx, sub in enumerate(subs):
+                code = sub["code"]
+                name = sub["name"]
+                is_sel = (code == self._selected_industry_code)
+                bg_c = "#eff6ff" if is_sel else T.CARD
+                fg_c = "#3b82f6" if is_sel else T.WHITE
+                btn = tk.Label(cg, text=name, font=FONT,
+                               bg=bg_c, fg=fg_c, padx=14, pady=8,
+                               cursor="hand2", relief=tk.FLAT)
+                btn.grid(row=idx // 2, column=idx % 2, padx=4, pady=4, sticky="nsew")
+                btn.bind("<Button-1>", lambda e, c=code, n=name:
+                         _select_industry(c, n))
+                btn.bind("<Enter>", lambda e, b=btn, s=is_sel:
+                         b.configure(bg="#dbeafe" if not s else "#eff6ff", fg="#3b82f6"))
+                btn.bind("<Leave>", lambda e, b=btn, s=is_sel:
+                         b.configure(bg="#eff6ff" if s else T.CARD,
+                                     fg="#3b82f6" if s else T.WHITE))
+            for i in range(2):
+                cg.grid_columnconfigure(i, weight=1)
+
+        def _clear_industry():
+            self._selected_industry_code = ""
+            self._selected_industry_name = "不限"
+            sel_var.set("不限")
+            # 清除右侧高亮
+            for w in sf_l.winfo_children():
+                if isinstance(w, tk.Label) and w.cget("fg") != T.MUTED:
+                    w.configure(bg=T.DARK, fg=T.GREY)
+            clear_lbl.configure(bg="#eff6ff", fg="#3b82f6")
+            for w in sf_r.winfo_children():
+                w.destroy()
+
+        def _select_industry(code, name):
+            self._selected_industry_code = code
+            self._selected_industry_name = name
+            sel_var.set(name)
+            # 清除"不限"高亮
+            clear_lbl.configure(bg=T.DARK, fg=T.MUTED)
+            # 刷新右侧
+            for cat in hierarchy:
+                for sub in cat.get("subs", []):
+                    if sub["code"] == code:
+                        _show_subs(cat)
+                        return
+
+        # 左侧大类列表：顶部放"不限"清除选项
+        clear_lbl = tk.Label(sf_l, text="  ◇ 不限（清除选择）", font=FONT_S,
+                            bg=T.DARK, fg=T.MUTED, anchor=tk.W, padx=14, pady=6,
+                            cursor="hand2")
+        clear_lbl.pack(fill=tk.X)
+        clear_lbl.bind("<Button-1>", lambda e: _clear_industry())
+        clear_lbl.bind("<Enter>", lambda e: clear_lbl.configure(bg=T.HOVER, fg=T.CYAN))
+        clear_lbl.bind("<Leave>", lambda e: clear_lbl.configure(bg=T.DARK, fg=T.MUTED))
+
+        tk.Frame(sf_l, bg=T.LINE, height=1).pack(fill=tk.X, padx=10)
+
+        for cat in hierarchy:
+            cat_name = cat["name"]
+            lbl = tk.Label(sf_l, text=f"  {cat_name}", font=FONT_S,
+                          bg=T.DARK, fg=T.GREY, anchor=tk.W, padx=14, pady=5,
+                          cursor="hand2")
+            lbl.pack(fill=tk.X)
+            lbl.bind("<Button-1>", lambda e, c=cat, l=lbl: _on_cat_click(c, l))
+            lbl.bind("<Enter>", lambda e, l=lbl: l.configure(bg=T.HOVER) if l.cget("fg") != T.CYAN else None)
+            lbl.bind("<Leave>", lambda e, l=lbl: l.configure(bg=T.DARK) if l.cget("fg") != T.CYAN else None)
+
+        def _on_cat_click(cat, lbl):
+            for w in sf_l.winfo_children():
+                if isinstance(w, tk.Label):
+                    w.configure(bg=T.DARK, fg=T.GREY)
+            lbl.configure(bg="#eff6ff", fg="#3b82f6")
+            _show_subs(cat)
+
+        # 默认选中第一个
+        if hierarchy:
+            first = sf_l.winfo_children()[0]
+            if isinstance(first, tk.Label):
+                _on_cat_click(hierarchy[0], first)
+
+        def confirm():
+            self.industry_var.set(self._selected_industry_name)
+            self.industry_btn.configure(text=f"{self._selected_industry_name} ▸", fg=T.CYAN)
+            dlg.destroy()
+
+        bf = tk.Frame(dlg, bg=T.DARK)
+        bf.pack(pady=(0, 10))
+        btn_ok = tk.Label(bf, text="确认选择", font=("Microsoft YaHei", 10, "bold"),
+                          bg=T.CYAN, fg="#ffffff", padx=22, pady=6,
+                          cursor="hand2", relief=tk.FLAT)
+        btn_ok.pack(side=tk.LEFT, padx=5)
+        btn_ok.bind("<Button-1>", lambda e: confirm())
+        btn_ok.bind("<Enter>", lambda e: btn_ok.configure(bg="#00e5ff"))
+        btn_ok.bind("<Leave>", lambda e: btn_ok.configure(bg=T.CYAN))
+        btn_no = tk.Label(bf, text="取消", font=FONT, bg=T.CARD, fg=T.GREY,
+                          padx=18, pady=6, cursor="hand2", relief=tk.FLAT)
+        btn_no.pack(side=tk.LEFT, padx=5)
+        btn_no.bind("<Button-1>", lambda e: dlg.destroy())
+        btn_no.bind("<Enter>", lambda e: btn_no.configure(bg=T.HOVER))
+        btn_no.bind("<Leave>", lambda e: btn_no.configure(bg=T.CARD))
+
+    def _toggle_salary_inputs(self):
+        enabled = self.salary_enabled_var.get()
+        state = tk.NORMAL if enabled else tk.DISABLED
+        bg = T.CARD if enabled else T.LINE
+        self._salary_min_entry.configure(state=state, bg=bg)
+        self._salary_max_entry.configure(state=state, bg=bg)
 
     def _clear_login(self):
         from cookies import delete
@@ -961,11 +1278,16 @@ class SalaryInsightApp:
         config = SearchConfig(
             keywords=self.keyword_var.get().strip(),
             industry=self.industry_var.get(),
+            industry_code=self._selected_industry_code,
             region=self.region_var.get(),
             experience_levels=self.exp_chips.selected(),
             education_levels=self.edu_chips.selected(),
             job_type=self.jobtype_chips.selected()[0] if self.jobtype_chips.selected() else "",
             company_scale=self.scale_chips.selected()[0] if self.scale_chips.selected() else "",
+            salary_min=_safe_float(self.salary_min_var.get()) if self.salary_enabled_var.get() else 0.0,
+            salary_max=_safe_float(self.salary_max_var.get()) if self.salary_enabled_var.get() else 0.0,
+            financing_stage=self.stage_chips.selected()[0] if self.stage_chips.selected() else "",
+            position_codes=",".join(self._selected_position_codes) if self._selected_position_codes else "",
             max_pages=self.pages_var.get(),
             platforms=tuple(platforms),
             use_mock=self.use_mock_var.get(),

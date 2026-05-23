@@ -12,7 +12,7 @@ from urllib.parse import quote
 from models import JobListing, SearchConfig
 from config import (
     EXPERIENCE_LEVELS, EDUCATION_LEVELS,
-    get_job_titles, get_company_names,
+    get_job_titles,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ BOSS_EXP_CODES = {
 }
 BOSS_DEGREE_CODES = {
     "学历不限": "", "初中及以下": "209", "中专/中技": "208",
-    "高中": "206", "大专": "202", "本科": "204", "硕士": "205", "博士": "203",
+    "高中": "206", "大专": "202", "本科": "203", "硕士": "204", "博士": "205",
 }
 BOSS_SCALE_CODES = {
     "不限": "", "0-20人": "301", "20-99人": "302",
@@ -54,6 +54,336 @@ BOSS_SCALE_CODES = {
 BOSS_JOBTYPE_CODES = {
     "不限": "", "全职": "1901", "实习": "1902", "兼职": "1903",
 }
+BOSS_SALARY_CODES = {
+    "不限": "", "3K以下": "402", "3-5K": "403", "5-10K": "404",
+    "10-20K": "405", "20-50K": "406", "50K以上": "407",
+}
+BOSS_STAGE_CODES = {
+    "不限": "", "未融资": "801", "天使轮": "802", "A轮": "803",
+    "B轮": "804", "C轮": "805", "D轮及以上": "806",
+    "已上市": "807", "不需要融资": "808",
+}
+# BOSS行业编码: app行业名 → BOSS行业code
+BOSS_INDUSTRY_CODES = {
+    "互联网/IT": "100000", "金融": "100200", "房地产/建筑": "100700",
+    "教育培训": "100300", "医疗健康": "100400",
+    "制造业": "100900", "消费品/零售": "101000",
+    "能源/环保": "101200", "物流/运输": "100500",
+    "文化/传媒": "100100", "汽车": "100800",
+    "电子/半导体": "101400", "制药/生物工程": "100400",
+    "专业服务(咨询/法律)": "100600",
+}
+
+
+def _load_city_codes() -> dict:
+    """从api/site.json.txt加载完整城市编码映射"""
+    import json as _json
+    site_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "api", "site.json.txt")
+    codes = {}
+    try:
+        with open(site_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        for province in data.get("zpData", {}).get("siteList", []):
+            for city in province.get("subLevelModelList", []):
+                name = city.get("name", "")
+                code = str(city.get("code", ""))
+                if name and code:
+                    codes[name] = code
+        # 补充hotCitySites中的城市（可能覆盖subLevel）
+        hot = data.get("zpData", {}).get("hotCitySites", [])
+        for city in hot:
+            name = city.get("name", "")
+            code = str(city.get("code", ""))
+            if name and code:
+                codes[name] = code
+        # 补充otherCitySites
+        other = data.get("zpData", {}).get("otherCitySites", [])
+        for city in other:
+            name = city.get("name", "")
+            code = str(city.get("code", ""))
+            if name and code:
+                codes[name] = code
+        logger.info("已加载%d个城市编码", len(codes))
+    except Exception as e:
+        logger.warning("加载城市编码失败: %s", e)
+    return codes
+
+
+def _load_industry_codes() -> dict:
+    """从api/industry.txt加载BOSS行业编码 (行业名→code)"""
+    import json as _json
+    ind_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "api", "industry.txt")
+    codes = {}
+    try:
+        with open(ind_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        for cat in data.get("zpData", []):
+            name = cat.get("name", "")
+            code = str(cat.get("code", ""))
+            if name and code:
+                codes[name] = code
+            for sub in cat.get("subLevelModelList", []):
+                sname = sub.get("name", "")
+                scode = str(sub.get("code", ""))
+                if sname and scode:
+                    codes[sname] = scode
+        logger.info("已加载%d个行业编码", len(codes))
+    except Exception as e:
+        logger.warning("加载行业编码失败: %s", e)
+    return codes
+
+
+# 模块加载时初始化数据缓存
+_CITY_CODES_FROM_FILE = {}
+_INDUSTRY_CODES_FROM_FILE = {}
+_POSITION_CODES_FROM_FILE = {}
+
+
+def _init_data():
+    global _CITY_CODES_FROM_FILE, _INDUSTRY_CODES_FROM_FILE, _POSITION_CODES_FROM_FILE
+    _CITY_CODES_FROM_FILE = _load_city_codes()
+    _INDUSTRY_CODES_FROM_FILE = _load_industry_codes()
+    _POSITION_CODES_FROM_FILE = _load_position_codes()
+    _load_position_hierarchy()
+    _load_industry_hierarchy()
+
+
+def _load_position_codes() -> dict:
+    """从api/cityForPosition.json.txt加载岗位编码 (岗位名→code)"""
+    import json as _json
+    pos_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "api", "cityForPosition.json.txt")
+    codes = {}
+    try:
+        with open(pos_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        for cat in data.get("zpData", {}).get("position", []):
+            for sub in cat.get("subLevelModelList", []):
+                for pos in sub.get("subLevelModelList", []):
+                    name = pos.get("name", "")
+                    code = str(pos.get("code", ""))
+                    if name and code:
+                        codes[name] = code
+        logger.info("已加载%d个岗位编码", len(codes))
+    except Exception as e:
+        logger.warning("加载岗位编码失败: %s", e)
+    return codes
+
+
+def get_industry_hierarchy() -> list:
+    """返回公司行业层级结构 [{'name': '互联网/AI', 'code': '100000',
+       'subs': [{'name': '互联网', 'code': '100020'}, ...]}]"""
+    return _INDUSTRY_HIERARCHY
+
+
+_INDUSTRY_HIERARCHY = []
+
+
+def _load_industry_hierarchy():
+    """加载公司行业层级结构"""
+    global _INDUSTRY_HIERARCHY
+    import json as _json
+    ind_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "api", "industry.txt")
+    result = []
+    try:
+        with open(ind_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        for cat in data.get("zpData", []):
+            entry = {"name": cat.get("name", ""), "code": str(cat.get("code", "")),
+                     "subs": []}
+            for sub in cat.get("subLevelModelList", []):
+                entry["subs"].append({
+                    "name": sub.get("name", ""),
+                    "code": str(sub.get("code", "")),
+                })
+            if entry["subs"]:
+                result.append(entry)
+        logger.info("已加载公司行业层级: %d个分类", len(result))
+    except Exception as e:
+        logger.warning("加载公司行业层级失败: %s", e)
+    _INDUSTRY_HIERARCHY = result
+
+
+def get_position_hierarchy() -> list:
+    """返回岗位层级结构 [{'name': '互联网/AI', 'code': '1010000',
+       'subs': [{'name': '后端开发', 'code': '1000020',
+         'positions': [{'name': 'Java', 'code': '100101'}, ...]}]}]
+    """
+    return _POSITION_HIERARCHY
+
+
+def get_position_categories() -> list:
+    """返回岗位顶层分类名列表"""
+    return [c["name"] for c in _POSITION_HIERARCHY]
+
+
+_POSITION_HIERARCHY = []
+
+
+def _load_position_hierarchy():
+    """加载岗位层级结构到_POSITION_HIERARCHY"""
+    global _POSITION_HIERARCHY
+    import json as _json
+    pos_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "api", "cityForPosition.json.txt")
+    result = []
+    try:
+        with open(pos_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+        for cat in data.get("zpData", {}).get("position", []):
+            entry = {"name": cat.get("name", ""), "code": str(cat.get("code", "")),
+                     "subs": []}
+            for sub in cat.get("subLevelModelList", []):
+                sub_entry = {"name": sub.get("name", ""), "code": str(sub.get("code", "")),
+                            "positions": []}
+                for pos in sub.get("subLevelModelList", []):
+                    sub_entry["positions"].append({
+                        "name": pos.get("name", ""),
+                        "code": str(pos.get("code", "")),
+                    })
+                if sub_entry["positions"]:
+                    entry["subs"].append(sub_entry)
+            if entry["subs"]:
+                result.append(entry)
+        logger.info("已加载岗位层级: %d个分类", len(result))
+    except Exception as e:
+        logger.warning("加载岗位层级失败: %s", e)
+    _POSITION_HIERARCHY = result
+
+
+def match_position_codes(keywords: str) -> str:
+    """将搜索关键词匹配到BOSS岗位编码，返回逗号分隔的code字符串"""
+    if not keywords or not _POSITION_CODES_FROM_FILE:
+        return ""
+    matched = []
+    kw_lower = keywords.lower()
+    for name, code in _POSITION_CODES_FROM_FILE.items():
+        # 关键词包含岗位名 或 岗位名包含关键词
+        if name.lower() in kw_lower or any(
+            k.strip().lower() in name.lower()
+            for k in keywords.replace(",", " ").replace("，", " ").replace("/", " ").split()
+            if len(k.strip()) >= 2
+        ):
+            if code not in matched:
+                matched.append(code)
+    if matched:
+        logger.info("关键词'%s'匹配到%d个岗位编码: %s", keywords, len(matched), ",".join(matched[:10]))
+    return ",".join(matched[:20])  # 最多20个
+
+
+def get_all_city_names() -> list:
+    """返回所有已加载的城市名称列表（供GUI城市选择器使用）"""
+    names = set(CITY_CODES.keys())
+    if _CITY_CODES_FROM_FILE:
+        names.update(_CITY_CODES_FROM_FILE.keys())
+    # 按拼音排序，常用城市优先
+    priority = {"全国": 0, "北京": 1, "上海": 2, "广州": 3, "深圳": 4,
+                "杭州": 5, "成都": 6, "武汉": 7, "南京": 8, "西安": 9,
+                "长沙": 10, "苏州": 11, "重庆": 12, "天津": 13}
+    names = sorted(names, key=lambda n: (priority.get(n, 99), n))
+    return names
+
+
+# 城市名首字→拼音首字母映射（覆盖全国城市名首字）
+_CITY_FIRST_CHAR_PINYIN = {
+    "全": "Q", "北": "B", "上": "S", "广": "G", "深": "S", "杭": "H",
+    "成": "C", "武": "W", "南": "N", "西": "X", "长": "C", "苏": "S",
+    "重": "C", "天": "T", "郑": "Z", "东": "D", "合": "H", "厦": "X",
+    "宁": "N", "青": "Q", "大": "D", "济": "J", "福": "F", "无": "W",
+    "佛": "F", "沈": "S", "昆": "K", "贵": "G", "海": "H", "石": "S",
+    "太": "T", "哈": "H", "南": "N", "兰": "L", "珠": "Z", "常": "C",
+    "温": "W", "鞍": "A", "安": "A", "阿": "A", "包": "B", "保": "B",
+    "宝": "B", "蚌": "B", "本": "B", "滨": "B", "亳": "B", "白": "B",
+    "巴": "B", "百": "B", "毕": "B", "沧": "C", "潮": "C", "滁": "C",
+    "赤": "C", "昌": "C", "郴": "C", "池": "C", "楚": "C", "崇": "C",
+    "澄": "C", "大": "D", "丹": "D", "德": "D", "东": "D", "达": "D",
+    "定": "D", "迪": "D", "儋": "D", "大": "D", "鄂": "E", "恩": "E",
+    "抚": "F", "阜": "F", "防": "F", "桂": "G", "赣": "G", "广": "G",
+    "甘": "G", "固": "G", "邯": "H", "衡": "H", "惠": "H", "湖": "H",
+    "淮": "H", "呼": "H", "河": "H", "菏": "H", "黄": "H", "黑": "H",
+    "鹤": "H", "葫": "H", "贺": "H", "怀": "H", "红": "H", "吉": "J",
+    "嘉": "J", "江": "J", "金": "J", "荆": "J", "九": "J", "揭": "J",
+    "锦": "J", "晋": "J", "佳": "J", "鸡": "J", "酒": "J", "焦": "J",
+    "景": "J", "开": "K", "昆": "K", "克": "K", "喀": "K", "廊": "L",
+    "连": "L", "临": "L", "柳": "L", "洛": "L", "泸": "L", "六": "L",
+    "拉": "L", "辽": "L", "丽": "L", "娄": "L", "乐": "L", "凉": "L",
+    "来": "L", "龙": "L", "茂": "M", "绵": "M", "马": "M", "梅": "M",
+    "牡": "M", "眉": "M", "南": "N", "宁": "N", "那": "N", "怒": "N",
+    "莆": "P", "萍": "P", "攀": "P", "普": "P", "平": "P", "濮": "P",
+    "盘": "P", "齐": "Q", "泉": "Q", "清": "Q", "秦": "Q", "庆": "Q",
+    "衢": "Q", "曲": "Q", "钦": "Q", "黔": "Q", "琼": "Q", "七": "Q",
+    "潜": "Q", "日": "R", "三": "S", "汕": "S", "宿": "S", "绍": "S",
+    "上": "S", "遂": "S", "韶": "S", "双": "S", "商": "S", "十": "S",
+    "随": "S", "神": "S", "松": "S", "朔": "S", "石": "S", "山": "S",
+    "唐": "T", "泰": "T", "台": "T", "通": "T", "铁": "T", "铜": "T",
+    "塔": "T", "吐": "T", "图": "T", "天": "T", "屯": "T", "乌": "W",
+    "潍": "W", "芜": "W", "威": "W", "渭": "W", "武": "W", "梧": "W",
+    "文": "W", "万": "W", "五": "W", "吴": "W", "西": "X", "厦": "X",
+    "咸": "X", "徐": "X", "襄": "X", "湘": "X", "邢": "X", "忻": "X",
+    "新": "X", "许": "X", "信": "X", "锡": "X", "香": "X", "孝": "X",
+    "仙": "X", "宣": "X", "银": "Y", "扬": "Y", "烟": "Y", "宜": "Y",
+    "岳": "Y", "玉": "Y", "运": "Y", "延": "Y", "榆": "Y", "阳": "Y",
+    "伊": "Y", "营": "Y", "雅": "Y", "云": "Y", "永": "Y", "益": "Y",
+    "鹰": "Y", "郑": "Z", "珠": "Z", "中": "Z", "镇": "Z", "肇": "Z",
+    "淄": "Z", "湛": "Z", "遵": "Z", "自": "Z", "资": "Z", "张": "Z",
+    "昭": "Z", "漳": "Z", "株": "Z", "舟": "Z", "周": "Z", "驻": "Z",
+    "枣": "Z", "张家界": "Z",
+}
+
+
+def get_city_pinyin_key(city_name: str) -> str:
+    """获取城市名的拼音首字母，用于分组"""
+    if not city_name:
+        return "A"
+    first = city_name[0]
+    return _CITY_FIRST_CHAR_PINYIN.get(first, "A")
+
+
+def get_salary_api_codes(min_k: float, max_k: float) -> str:
+    """将用户薪资区间(min/max K)映射到BOSS API的salary参数codes"""
+    if min_k <= 0 and max_k <= 0:
+        return ""
+    codes = []
+    # BOSS薪资档位: 402=3K以下, 403=3-5K, 404=5-10K, 405=10-20K, 406=20-50K, 407=50K以上
+    bands = [
+        ("402", 0, 3),
+        ("403", 3, 5),
+        ("404", 5, 10),
+        ("405", 10, 20),
+        ("406", 20, 50),
+        ("407", 50, float("inf")),
+    ]
+    for code, lo, hi in bands:
+        if min_k < hi and max_k > lo:
+            codes.append(code)
+    return ",".join(codes)
+
+
+# 热门城市列表（用于城市选择器优先展示）
+HOT_CITIES = ["全国", "北京", "上海", "广州", "深圳", "杭州", "成都",
+              "武汉", "南京", "西安", "长沙", "苏州", "重庆", "天津"]
+
+
+def get_city_code(city_name: str) -> str:
+    """获取BOSS城市编码，优先从文件数据获取，fallback到硬编码"""
+    if _CITY_CODES_FROM_FILE:
+        code = _CITY_CODES_FROM_FILE.get(city_name, "")
+        if code:
+            return code
+    return CITY_CODES.get(city_name, "100010000")
+
+
+def get_industry_code(industry_name: str) -> str:
+    """获取BOSS行业编码，优先映射表，fallback到industry文件"""
+    code = BOSS_INDUSTRY_CODES.get(industry_name, "")
+    if code:
+        return code
+    if _INDUSTRY_CODES_FROM_FILE:
+        return _INDUSTRY_CODES_FROM_FILE.get(industry_name, "")
+    return ""
 
 
 class BossSpider:
@@ -175,7 +505,7 @@ class BossSpider:
 
         jobs = []
         query = config.keywords or " ".join(get_job_titles(config.industry)[:2])
-        city_code = CITY_CODES.get(config.region, "100010000")
+        city_code = get_city_code(config.region)
 
         # 计算筛选API参数（多选时逗号拼接，全部选中时不传参）
         exp_code = ""
@@ -194,11 +524,23 @@ class BossSpider:
         scale_code = ""
         if config.company_scale:
             scale_code = BOSS_SCALE_CODES.get(config.company_scale, "")
+        # 新增: 行业编码（优先用户选择的行业code）
+        industry_code = config.industry_code if config.industry_code else get_industry_code(config.industry)
+        # 薪资范围编码：映射到BOSS API salary codes
+        salary_code = get_salary_api_codes(config.salary_min, config.salary_max)
+        # 新增: 融资阶段编码
+        stage_code = ""
+        if config.financing_stage:
+            stage_code = BOSS_STAGE_CODES.get(config.financing_stage, "")
+        # 岗位编码：仅当用户在GUI中明确选择时才传递给API
+        position_code = config.position_codes
 
         for page in range(1, min(config.max_pages + 1, 5)):
             time.sleep(random.uniform(2, 4))
             result = self._api_call(query, city_code, page, exp_code, degree_code,
-                                    job_type_code, scale_code)
+                                    job_type_code, scale_code,
+                                    industry_code, salary_code, stage_code,
+                                    position_code)
             if result is None:
                 break
             if result.get("code") != 0:
@@ -238,11 +580,21 @@ class BossSpider:
             if len(job_list) < 20:
                 break
 
+        # 本地二次筛选：按用户精确薪资区间过滤
+        if config.salary_min > 0 or config.salary_max > 0:
+            before = len(jobs)
+            jobs = [j for j in jobs
+                    if _salary_in_range(j, config.salary_min, config.salary_max)]
+            logger.info("薪资本地筛选: %d -> %d 条 (区间 %.0f-%.0fK)",
+                        before, len(jobs), config.salary_min, config.salary_max)
+
         return jobs
 
     def _api_call(self, query: str, city: str, page: int,
                   experience: str = "", degree: str = "",
-                  job_type: str = "", scale: str = "") -> dict | None:
+                  job_type: str = "", scale: str = "",
+                  industry: str = "", salary: str = "",
+                  stage: str = "", position: str = "") -> dict | None:
         """用raw socket POST调用BOSS搜索API"""
         cookie_str = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
         params = [('page', str(page)), ('pageSize', '30'), ('city', city),
@@ -255,6 +607,14 @@ class BossSpider:
             params.append(('jobType', job_type))
         if scale:
             params.append(('scale', scale))
+        if industry:
+            params.append(('industry', industry))
+        if salary:
+            params.append(('salary', salary))
+        if stage:
+            params.append(('stage', stage))
+        if position:
+            params.append(('position', position))
         body = '&'.join(f'{quote(str(k))}={quote(str(v))}'
                         for k, v in params)
         encoded_query = quote(query)
@@ -372,6 +732,12 @@ class BossSpider:
 
 # ============ GUI接口 ============
 
+# 模块加载时初始化数据
+try:
+    _init_data()
+except Exception:
+    pass
+
 _boss_spider: BossSpider | None = None
 
 
@@ -417,6 +783,13 @@ def boss_has_cookies() -> bool:
 
 
 # ============ 工具函数 ============
+
+def _salary_in_range(job, min_k: float, max_k: float) -> bool:
+    """判断岗位均薪是否落在用户指定区间内"""
+    if job.salary_avg == 0:
+        return True  # 面议的保留
+    return min_k <= job.salary_avg <= max_k
+
 
 def _parse_boss_salary(desc: str) -> tuple:
     """解析BOSS薪资: '17-30K' / '200-400元/天' / '面议'"""

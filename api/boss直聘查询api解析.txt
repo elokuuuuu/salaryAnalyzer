@@ -1,0 +1,61 @@
+boss直聘搜索分析
+请求api
+https://www.zhipin.com/web/geek/jobs?city=101280100&position=100101,100102,101313&jobType=1902&salary=405&experience=108&degree=202&industry=100017&scale=305&stage=802&query=%E5%85%A8%E6%A0%88%E5%B7%A5%E7%A8%8B%E5%B8%88
+
+baseURL:https://www.zhipin.com/web/geek/jobs
+
+参数：
+city: 101280100(广州）城市信息在site.json
+
+position: 100101,100102,101313 岗位（可多选）存在cityForPosition.json
+
+jobType:1902 求职类型 全职1901，实习1902，兼职1903
+
+salary=405 薪资待遇
+3K以下 		402
+3-5K     		403
+5-10K   		404
+10-20K  		405
+20-50K		406
+50K以上		407
+
+experience = 108 工作经验
+在校生		108
+应届生		102
+经验不限		101
+1年以内		103
+1-3年		104
+3-5年		105
+5-10年		106
+10年以上		107
+
+degree = 202 学历要求
+初中及以下	209
+中专/中技	208
+高中			206
+大专			202
+本科			203
+硕士			204
+博士			205
+
+industry=100017公司行业 存在industry.json
+
+scale=305公司规模
+0-20人		301
+20-99人		302
+100-499人	303
+500-999人	304
+1000-9999人	305
+10000人以上	306
+
+state = 802 融资阶段
+未融资		801
+天使轮		802
+A轮			803
+B轮			804
+C轮			805
+D轮及以上	806
+已上市		807
+不需要融资	808
+
+query 查询信息
