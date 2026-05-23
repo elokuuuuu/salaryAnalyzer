@@ -17,6 +17,7 @@ class JobListing:
     company_scale: str = ""     # 公司规模
     industry: str = ""          # 所属行业
     source: str = ""            # 来源平台 (boss_zhipin / zhaopin / calibrated)
+    job_type: str = ""          # 求职类型 (全职/兼职/实习)
     crawl_time: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     salary_avg: float = 0.0     # 月薪均值(千元)，清洗后填充
 

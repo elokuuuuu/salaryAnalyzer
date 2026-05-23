@@ -347,6 +347,7 @@ def get_salary_api_codes(min_k: float, max_k: float) -> str:
     if min_k <= 0 and max_k <= 0:
         return ""
     codes = []
+    effective_max = max_k if max_k > 0 else float("inf")
     # BOSS薪资档位: 402=3K以下, 403=3-5K, 404=5-10K, 405=10-20K, 406=20-50K, 407=50K以上
     bands = [
         ("402", 0, 3),
@@ -357,7 +358,7 @@ def get_salary_api_codes(min_k: float, max_k: float) -> str:
         ("407", 50, float("inf")),
     ]
     for code, lo, hi in bands:
-        if min_k < hi and max_k > lo:
+        if min_k < hi and effective_max > lo:
             codes.append(code)
     return ",".join(codes)
 
@@ -566,12 +567,16 @@ class BossSpider:
                     edu = _map_boss_field(edu_desc, EDUCATION_LEVELS, "学历不限")
 
                     scale_name = item.get("brandScaleName", "") or ""
+                    # BOSS API返回jobType: 0=全职, 4=实习, 5=校招, 6=兼职
+                    jt_map = {0: "全职", 4: "实习", 5: "校招", 6: "兼职"}
+                    job_type = jt_map.get(item.get("jobType"), "")
                     jobs.append(JobListing(
                         title=title, company=company, location=config.region,
                         salary_min=smin, salary_max=smax,
                         experience=exp, education=edu,
                         company_scale=scale_name,
                         industry=config.industry, source="boss_zhipin",
+                        job_type=job_type,
                     ))
                 except Exception:
                     continue
@@ -785,10 +790,14 @@ def boss_has_cookies() -> bool:
 # ============ 工具函数 ============
 
 def _salary_in_range(job, min_k: float, max_k: float) -> bool:
-    """判断岗位均薪是否落在用户指定区间内"""
+    """判断岗位均薪是否落在用户指定区间内（0侧=不限）"""
     if job.salary_avg == 0:
         return True  # 面议的保留
-    return min_k <= job.salary_avg <= max_k
+    if min_k > 0 and job.salary_avg < min_k:
+        return False
+    if max_k > 0 and job.salary_avg > max_k:
+        return False
+    return True
 
 
 def _parse_boss_salary(desc: str) -> tuple:

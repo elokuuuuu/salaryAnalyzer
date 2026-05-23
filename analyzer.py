@@ -7,6 +7,14 @@ from models import JobListing, SalaryStats, SearchConfig
 from config import EXPERIENCE_LEVELS, EDUCATION_LEVELS
 
 
+def _normalize_job_type(val) -> str:
+    """求职类型映射：0=全职, 4=实习, 5=校招, 6=兼职"""
+    jt_map = {0: "全职", 4: "实习", 5: "校招", 6: "兼职",
+              "0": "全职", "4": "实习", "5": "校招", "6": "兼职",
+              "全职": "全职", "实习": "实习", "校招": "校招", "兼职": "兼职"}
+    return jt_map.get(val, "")
+
+
 def jobs_to_dataframe(jobs: list[JobListing]) -> pd.DataFrame:
     """将JobListing列表转为pandas DataFrame"""
     records = [{
@@ -15,6 +23,7 @@ def jobs_to_dataframe(jobs: list[JobListing]) -> pd.DataFrame:
         "salary_avg": j.salary_avg, "experience": j.experience,
         "education": j.education, "company_scale": j.company_scale,
         "industry": j.industry, "source": j.source,
+        "job_type": _normalize_job_type(j.job_type),
     } for j in jobs]
     df = pd.DataFrame(records)
     if df.empty:

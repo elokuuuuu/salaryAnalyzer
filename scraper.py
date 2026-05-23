@@ -330,6 +330,7 @@ class SeleniumZhaopinScraper:
                     experience=experience, education=education,
                     company_scale="",
                     industry=config.industry, source="zhaopin",
+                    job_type=config.job_type,
                 ))
             except Exception:
                 continue
@@ -448,6 +449,7 @@ class MockDataGenerator:
                 experience=exp, education=edu,
                 company_scale=scale_label,
                 industry=industry, source="calibrated",
+                job_type=config.job_type,
             ))
 
         logger.info("生成校准模拟数据 %d 条 (行业=%s, 城市=%s, 岗位数=%d)",

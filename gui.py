@@ -610,14 +610,15 @@ class SalaryInsightApp:
 
     def _build_table(self):
         cols = ("title", "company", "company_scale", "location", "salary_avg",
-                "experience", "education", "source")
+                "experience", "education", "job_type", "source")
         self.tree = ttk.Treeview(self.table_container, columns=cols,
                                  show="headings", height=10)
         cfg = [
             ("title", "岗位名称", 190), ("company", "公司", 140),
             ("company_scale", "规模", 80), ("location", "地区", 70),
             ("salary_avg", "均薪(K)", 70), ("experience", "经验", 70),
-            ("education", "学历", 60), ("source", "来源", 80),
+            ("education", "学历", 60), ("job_type", "求职类型", 60),
+            ("source", "来源", 80),
         ]
         for cid, ctxt, cw in cfg:
             self.tree.heading(cid, text=ctxt)
@@ -1431,6 +1432,7 @@ class SalaryInsightApp:
                 f'{row.get("salary_avg", 0):.1f}',
                 row.get("experience", ""),
                 row.get("education", ""),
+                row.get("job_type", ""),
                 row.get("source", ""),
             ))
 
