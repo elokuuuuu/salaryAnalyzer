@@ -13,8 +13,9 @@ import pandas as pd
 
 from models import SearchConfig
 from config import (EXPERIENCE_LEVELS, EDUCATION_LEVELS,
-                    JOB_TYPES, COMPANY_SCALES, FINANCING_STAGES)
-from scraper import scrape_jobs, start_login, finish_login, cancel_login
+                    JOB_TYPES, COMPANY_SCALES, FINANCING_STAGES,
+                    COMPANY_TYPES)
+from scraper import scrape_jobs, start_login, finish_login, cancel_login, zhaopin_has_cookies
 from analyzer import (
     jobs_to_dataframe, clean_salary_data, percentile_analysis,
     trend_comparison, analyze_by_dimension, supply_demand_analysis,
@@ -23,7 +24,6 @@ from reporter import (
     generate_bar_chart, generate_boxplot_chart, generate_distribution_chart,
     generate_all_charts, export_to_docx, export_to_pdf,
 )
-from cookies import exists as cookie_exists
 from ai_analyzer import analyze as ai_analyze, has_api_key, save_api_key, load_config
 from boss_scraper import (boss_login, boss_finish_login, boss_cancel_login,
                           boss_has_cookies, get_all_city_names,
@@ -136,10 +136,13 @@ def _input_row(parent):
 # ═══════════════════════════════════════════════════════════
 
 class ChipGroup:
-    """可选芯片组"""
+    """可选芯片组 — 支持单选/多选，可动态切换"""
 
     def __init__(self, parent, options: tuple, bg=T.DARK):
         self.bg = bg
+        self.options = options
+        self.single = False
+        self._default = options[0] if options else ""
         self.vars = {}
         self.chips = {}
         frame = tk.Frame(parent, bg=bg)
@@ -151,7 +154,7 @@ class ChipGroup:
                             padx=10, pady=5,
                             cursor="hand2", relief=tk.FLAT)
             chip.grid(row=i // 2, column=i % 2, padx=2, pady=2, sticky="ew")
-            chip.bind("<Button-1>", lambda e, v=var, c=chip: self._toggle(v, c))
+            chip.bind("<Button-1>", lambda e, v=var, c=chip, o=opt: self._toggle(v, c, o))
             self._style(chip, var.get())
             self.vars[opt] = var
             self.chips[opt] = chip
@@ -159,10 +162,33 @@ class ChipGroup:
             frame.grid_columnconfigure(i, weight=1)
         self.frame = frame
 
-    def _toggle(self, var, chip):
-        new = not var.get()
-        var.set(new)
-        self._style(chip, new)
+    def switch_mode(self, single: bool, default: str = ""):
+        """切换单选/多选模式，单选时重置为只选中default"""
+        self.single = single
+        default = default or self._default
+        if single:
+            for o, v in self.vars.items():
+                v.set(o == default)
+            for o, c in self.chips.items():
+                self._style(c, o == default)
+        else:
+            for o, v in self.vars.items():
+                v.set(True)
+            for o, c in self.chips.items():
+                self._style(c, True)
+
+    def _toggle(self, var, chip, opt):
+        if self.single:
+            if var.get():
+                return
+            for o, v in self.vars.items():
+                v.set(o == opt)
+            for o, c in self.chips.items():
+                self._style(c, o == opt)
+        else:
+            new = not var.get()
+            var.set(new)
+            self._style(chip, new)
 
     def _style(self, chip, active):
         if active:
@@ -192,6 +218,7 @@ class SalaryInsightApp:
         self.summary: dict = {}
         self.charts: dict = {}
         self._scraping_thread: threading.Thread | None = None
+        self.search_mode = "combined"  # "boss" | "zhaopin" | "combined"
 
         self._setup_styles()
         self._build_layout()
@@ -307,31 +334,50 @@ class SalaryInsightApp:
         tk.Label(sf, text="PARAMETERS", font=("Consolas", 8), fg=T.MUTED,
                  bg=T.DARK).pack(anchor=tk.W, padx=14, pady=(0, 10))
 
+        # ── 抓取平台（优先选择）──
+        _section_label(sf, "抓取平台", padtop=6)
+        self._build_platform_selector(sf)
+
+        # ══ BOSS直聘 专属条件 ══
+        self.boss_fields = tk.Frame(sf, bg=T.DARK)
+
         # 公司行业
-        _section_label(sf, "公司行业（可选）")
-        row = _input_row(sf)
+        _section_label(self.boss_fields, "公司行业（可选）")
+        row = _input_row(self.boss_fields)
         self.industry_var = tk.StringVar(value="不限")
         self.industry_btn = tk.Label(row, text="互联网/IT ▸", font=FONT_S,
                                      fg=T.CYAN, bg=T.CARD, cursor="hand2",
                                      padx=8, pady=6)
         self.industry_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, pady=4)
         self.industry_btn.bind("<Button-1>", lambda e: self._show_industry_picker())
-        self._selected_industry_code: str = ""  # 默认不限
+        self._selected_industry_code: str = ""
         self._selected_industry_name: str = "不限"
 
-        # 地区
-        _section_label(sf, "目标地区")
-        row = _input_row(sf)
-        self._city_list = get_all_city_names()
-        hot_cities = [c for c in HOT_CITIES if c in self._city_list]
-        self.region_var = tk.StringVar(value=hot_cities[0] if hot_cities else "全国")
-        cb = ttk.Combobox(row, textvariable=self.region_var,
-                          values=hot_cities, state="readonly", font=FONT)
-        cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 4), pady=6)
-        tk.Label(row, text="更多 ▸", font=FONT_XS, fg=T.CYAN, bg=T.CARD,
-                 cursor="hand2", padx=8, pady=6).pack(side=tk.LEFT, padx=(0, 8))
-        row.winfo_children()[-1].bind("<Button-1>",
-                                      lambda e: self._show_city_picker())
+        # 岗位分类选择
+        _section_label(self.boss_fields, "岗位分类（可选）")
+        row = _input_row(self.boss_fields)
+        self.position_var = tk.StringVar(value="")
+        self.position_btn = tk.Label(row, text="选择岗位分类 ▸", font=FONT_S,
+                                     fg=T.CYAN, bg=T.CARD, cursor="hand2",
+                                     padx=8, pady=6)
+        self.position_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, pady=4)
+        self.position_btn.bind("<Button-1>", lambda e: self._show_position_picker())
+        self._selected_position_codes: list = []
+
+        # 融资阶段
+        _section_label(self.boss_fields, "融资阶段")
+        self.stage_chips = ChipGroup(self.boss_fields, tuple(FINANCING_STAGES))
+
+        # ══ 智联招聘 专属条件 ══
+        self.zhaopin_fields = tk.Frame(sf, bg=T.DARK)
+
+        # 公司性质
+        _section_label(self.zhaopin_fields, "公司性质")
+        self.company_type_chips = ChipGroup(self.zhaopin_fields, tuple(COMPANY_TYPES))
+
+        # ══ 通用条件（双平台交集）══
+        tk.Label(sf, text="通用条件", font=FONT_XS, fg=T.MUTED,
+                 bg=T.DARK).pack(anchor=tk.W, padx=14, pady=(16, 4))
 
         # 关键词
         _section_label(sf, "岗位关键词")
@@ -346,16 +392,19 @@ class SalaryInsightApp:
         e.bind("<FocusOut>",
                lambda ev: ev.widget.configure(bg=T.CARD))
 
-        # 岗位分类选择
-        _section_label(sf, "岗位分类（可选）")
+        # 地区
+        _section_label(sf, "目标地区")
         row = _input_row(sf)
-        self.position_var = tk.StringVar(value="")
-        self.position_btn = tk.Label(row, text="选择岗位分类 ▸", font=FONT_S,
-                                     fg=T.CYAN, bg=T.CARD, cursor="hand2",
-                                     padx=8, pady=6)
-        self.position_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, pady=4)
-        self.position_btn.bind("<Button-1>", lambda e: self._show_position_picker())
-        self._selected_position_codes: list = []  # 存储选中的position codes
+        self._city_list = get_all_city_names()
+        hot_cities = [c for c in HOT_CITIES if c in self._city_list]
+        self.region_var = tk.StringVar(value=hot_cities[0] if hot_cities else "全国")
+        cb = ttk.Combobox(row, textvariable=self.region_var,
+                          values=hot_cities, state="readonly", font=FONT)
+        cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 4), pady=6)
+        tk.Label(row, text="更多 ▸", font=FONT_XS, fg=T.CYAN, bg=T.CARD,
+                 cursor="hand2", padx=8, pady=6).pack(side=tk.LEFT, padx=(0, 8))
+        row.winfo_children()[-1].bind("<Button-1>",
+                                      lambda e: self._show_city_picker())
 
         # 经验
         _section_label(sf, "经验要求")
@@ -405,22 +454,14 @@ class SalaryInsightApp:
         tk.Label(row, text="K", font=FONT_XS, fg=T.MUTED, bg=T.CARD).pack(
             side=tk.LEFT, padx=2, pady=6)
 
-        # 融资阶段
-        _section_label(sf, "融资阶段")
-        self.stage_chips = ChipGroup(sf, tuple(FINANCING_STAGES))
-
-        # 抓取平台
-        _section_label(sf, "抓取平台")
-        pf = tk.Frame(sf, bg=T.DARK)
-        pf.pack(fill=tk.X, padx=14, pady=(0, 6))
-        self.use_boss_var = tk.BooleanVar(value=True)
-        self.use_zhaopin_var = tk.BooleanVar(value=True)
-        for var, text in [(self.use_boss_var, "BOSS直聘"), (self.use_zhaopin_var, "智联招聘")]:
-            cb = tk.Checkbutton(pf, text=text, variable=var,
-                               font=FONT_S, bg=T.DARK, fg=T.GREY,
-                               selectcolor=T.DARK, activebackground=T.DARK,
-                               activeforeground=T.CYAN, relief=tk.FLAT)
-            cb.pack(side=tk.LEFT, padx=(0, 12))
+        # 页数
+        _section_label(sf, "最大抓取页数")
+        row = _input_row(sf)
+        self.pages_var = tk.IntVar(value=5)
+        ttk.Spinbox(row, from_=1, to=20, textvariable=self.pages_var,
+                    width=4, font=FONT).pack(side=tk.LEFT, padx=(8, 0), pady=6)
+        tk.Label(row, text="页 (每页 20-30 条)", font=FONT_XS, fg=T.MUTED,
+                 bg=T.CARD).pack(side=tk.LEFT, padx=6, pady=6)
 
         # 校准数据开关
         row = _input_row(sf)
@@ -434,15 +475,6 @@ class SalaryInsightApp:
                                  relief=tk.FLAT)
         cb_mock.pack(anchor=tk.W, padx=6, pady=6)
 
-        # 页数
-        _section_label(sf, "最大抓取页数")
-        row = _input_row(sf)
-        self.pages_var = tk.IntVar(value=5)
-        ttk.Spinbox(row, from_=1, to=20, textvariable=self.pages_var,
-                    width=4, font=FONT).pack(side=tk.LEFT, padx=(8, 0), pady=6)
-        tk.Label(row, text="页 (每页 20-30 条)", font=FONT_XS, fg=T.MUTED,
-                 bg=T.CARD).pack(side=tk.LEFT, padx=6, pady=6)
-
         # AI 开关
         row = _input_row(sf)
         self.ai_enabled_var = tk.BooleanVar(value=False)
@@ -454,6 +486,9 @@ class SalaryInsightApp:
                                activeforeground=T.CYAN,
                                relief=tk.FLAT)
         cb_ai.pack(anchor=tk.W, padx=6, pady=6)
+
+        # 初始状态：联合搜索默认显示BOSS专属字段
+        self._on_platform_change("combined")
 
         # ── 搜索按钮 ──
         self.search_btn_frm = tk.Frame(sf, bg=T.CYAN)
@@ -484,12 +519,71 @@ class SalaryInsightApp:
         _mk_btn(sf, "—  清除登录状态  —", T.RED, FONT_XS, 6, 2,
                 command=self._clear_login).pack(fill=tk.X, padx=14, pady=(2, 16))
 
+    def _build_platform_selector(self, parent):
+        """构建平台选择器（BOSS直聘 / 智联招聘 / 联合搜索）"""
+        pf = tk.Frame(parent, bg=T.DARK)
+        pf.pack(fill=tk.X, padx=14, pady=(0, 6))
+        pf.grid_columnconfigure(0, weight=1)
+        pf.grid_columnconfigure(1, weight=1)
+        pf.grid_columnconfigure(2, weight=1)
+
+        self._platform_btns = {}
+        modes = [
+            ("boss", "BOSS直聘"),
+            ("zhaopin", "智联招聘"),
+            ("combined", "联合搜索"),
+        ]
+        for i, (mode, label) in enumerate(modes):
+            btn = tk.Label(pf, text=label, font=FONT_S,
+                          bg=T.CARD, fg=T.GREY,
+                          padx=8, pady=7, cursor="hand2",
+                          relief=tk.FLAT)
+            btn.grid(row=0, column=i, padx=(0, 3) if i < 2 else (0, 0), sticky="ew")
+            btn.bind("<Button-1>", lambda e, m=mode: self._on_platform_change(m))
+            btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=T.HOVER))
+            btn.bind("<Leave>", lambda e, b=btn, m=mode: b.configure(
+                bg=T.CYAN if self.search_mode == m else T.CARD))
+            self._platform_btns[mode] = btn
+
+    def _on_platform_change(self, mode: str):
+        """切换平台模式：显示/隐藏对应搜索条件 + 切换单选/多选
+        boss:     BOSS专属 + 交集（多选）
+        zhaopin:  智联专属 + 交集（单选）
+        combined: 仅交集（单选，取双平台共同能力）
+        """
+        self.search_mode = mode
+        single = mode in ("zhaopin", "combined")
+        for m, btn in self._platform_btns.items():
+            if m == mode:
+                btn.configure(bg=T.CYAN, fg="#ffffff")
+            else:
+                btn.configure(bg=T.CARD, fg=T.GREY)
+        # BOSS专属字段
+        if mode == "boss":
+            self.boss_fields.pack(fill=tk.X, after=self._platform_btns["combined"].master)
+        else:
+            self.boss_fields.pack_forget()
+        # 智联专属字段
+        if mode == "zhaopin":
+            self.zhaopin_fields.pack(fill=tk.X, after=self._platform_btns["combined"].master)
+        else:
+            self.zhaopin_fields.pack_forget()
+        # 通用条件芯片组：BOSS多选，智联/联合单选
+        self.exp_chips.switch_mode(single, "经验不限")
+        self.edu_chips.switch_mode(single, "学历不限")
+        self.jobtype_chips.switch_mode(single, "不限")
+        self.scale_chips.switch_mode(single, "不限")
+        # BOSS专属芯片组跟随BOSS模式（多选），否则单选
+        self.stage_chips.switch_mode(not (mode == "boss"), "不限")
+        # 智联专属芯片组始终单选
+        self.company_type_chips.switch_mode(True, "不限")
+
     def _build_login_status(self, parent):
         self._login_labels = {}
         self._login_btns = {}
         for name, ok, login_cmd in [
             ("BOSS直聘", boss_has_cookies(), lambda: self._start_login("boss")),
-            ("智联招聘", cookie_exists("zhaopin"), lambda: self._start_login("zhaopin")),
+            ("智联招聘", zhaopin_has_cookies(), lambda: self._start_login("zhaopin")),
         ]:
             row = tk.Frame(parent, bg=T.DARK)
             row.pack(fill=tk.X, pady=1)
@@ -700,7 +794,7 @@ class SalaryInsightApp:
 
     def _refresh_login_status(self):
         for name, ok in [("BOSS直聘", boss_has_cookies()),
-                         ("智联招聘", cookie_exists("zhaopin"))]:
+                         ("智联招聘", zhaopin_has_cookies())]:
             labels = self._login_labels.get(name)
             if labels:
                 dot, nl, sl = labels
@@ -1253,9 +1347,11 @@ class SalaryInsightApp:
         self._salary_max_entry.configure(state=state, bg=bg)
 
     def _clear_login(self):
-        from cookies import delete
         if messagebox.askyesno("确认", "清除所有平台登录状态？"):
-            delete("zhaopin")
+            zp_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "data", "cookies_zhaopin.json")
+            if os.path.exists(zp_file):
+                os.remove(zp_file)
             boss_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                      "data", "cookies_boss.json")
             if os.path.exists(boss_file):
@@ -1271,9 +1367,9 @@ class SalaryInsightApp:
             return
 
         platforms = []
-        if self.use_boss_var.get():
+        if self.search_mode in ("boss", "combined"):
             platforms.append("boss")
-        if self.use_zhaopin_var.get():
+        if self.search_mode in ("zhaopin", "combined"):
             platforms.append("zhaopin")
 
         config = SearchConfig(
@@ -1288,6 +1384,7 @@ class SalaryInsightApp:
             salary_min=_safe_float(self.salary_min_var.get()) if self.salary_enabled_var.get() else 0.0,
             salary_max=_safe_float(self.salary_max_var.get()) if self.salary_enabled_var.get() else 0.0,
             financing_stage=self.stage_chips.selected()[0] if self.stage_chips.selected() else "",
+            company_type=self.company_type_chips.selected()[0] if self.company_type_chips.selected() else "",
             position_codes=",".join(self._selected_position_codes) if self._selected_position_codes else "",
             max_pages=self.pages_var.get(),
             platforms=tuple(platforms),

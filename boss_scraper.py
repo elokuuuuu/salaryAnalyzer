@@ -407,6 +407,11 @@ class BossSpider:
             if headless:
                 co.set_argument('--headless')
             co.set_argument('--window-size', '1920,1080')
+            # 独立用户目录 + 自动端口，不与 Zhaopin Selenium 的 profile/9222 冲突
+            import tempfile, os as _os
+            user_data = _os.path.join(tempfile.gettempdir(), 'boss_edge_profile')
+            co.set_user_data_path(user_data)
+            co.auto_port()
             self.page = ChromiumPage(co)
             self.page.run_cdp('Page.addScriptToEvaluateOnNewDocument', source='''
                 Object.defineProperty(navigator, 'deviceMemory', {value: 8});
@@ -537,7 +542,7 @@ class BossSpider:
         position_code = config.position_codes
 
         for page in range(1, min(config.max_pages + 1, 5)):
-            time.sleep(random.uniform(2, 4))
+            time.sleep(random.uniform(5, 8))
             result = self._api_call(query, city_code, page, exp_code, degree_code,
                                     job_type_code, scale_code,
                                     industry_code, salary_code, stage_code,
@@ -575,7 +580,7 @@ class BossSpider:
                         salary_min=smin, salary_max=smax,
                         experience=exp, education=edu,
                         company_scale=scale_name,
-                        industry=config.industry, source="boss_zhipin",
+                        industry=config.industry, source="BOSS直聘",
                         job_type=job_type,
                     ))
                 except Exception:

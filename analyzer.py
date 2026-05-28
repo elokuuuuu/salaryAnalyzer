@@ -11,8 +11,9 @@ def _normalize_job_type(val) -> str:
     """求职类型映射：0=全职, 4=实习, 5=校招, 6=兼职"""
     jt_map = {0: "全职", 4: "实习", 5: "校招", 6: "兼职",
               "0": "全职", "4": "实习", "5": "校招", "6": "兼职",
-              "全职": "全职", "实习": "实习", "校招": "校招", "兼职": "兼职"}
-    return jt_map.get(val, "")
+              "全职": "全职", "实习": "实习", "校招": "校招", "兼职": "兼职",
+              "不限": "", "": ""}
+    return jt_map.get(val, str(val) if val else "")
 
 
 def jobs_to_dataframe(jobs: list[JobListing]) -> pd.DataFrame:

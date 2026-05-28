@@ -56,6 +56,7 @@ class SearchConfig:
     salary_min: float = 0.0               # 薪资下限(K)
     salary_max: float = 0.0               # 薪资上限(K)
     financing_stage: str = ""             # 融资阶段
+    company_type: str = ""                # 公司性质（智联招聘）
     position_codes: str = ""              # BOSS岗位编码（逗号分隔）
     industry_code: str = ""               # BOSS公司行业编码（从行业选择器选定）
     max_pages: int = 5                    # 最大抓取页数
