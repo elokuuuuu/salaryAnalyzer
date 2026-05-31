@@ -1,13 +1,13 @@
-"""BOSS直聘抓取模块 — DrissionPage + raw socket API"""
+"""BOSS直聘抓取模块 — DrissionPage + requests API"""
 import logging
 import os
-import socket
-import ssl
 import time
 import json
 import random
 import threading
 from urllib.parse import quote
+
+import requests
 
 from models import JobListing, SearchConfig
 from config import (
@@ -408,8 +408,11 @@ class BossSpider:
                 co.set_argument('--headless')
             co.set_argument('--window-size', '1920,1080')
             # 独立用户目录 + 自动端口，不与 Zhaopin Selenium 的 profile/9222 冲突
-            import tempfile, os as _os
-            user_data = _os.path.join(tempfile.gettempdir(), 'boss_edge_profile')
+            # 使用项目data下的持久化目录，保留BOSS登录状态，避免每次弹登录页
+            import os as _os
+            user_data = _os.path.join(_os.path.dirname(
+                _os.path.abspath(__file__)), "data", "boss_edge_profile")
+            _os.makedirs(user_data, exist_ok=True)
             co.set_user_data_path(user_data)
             co.auto_port()
             self.page = ChromiumPage(co)
@@ -437,7 +440,14 @@ class BossSpider:
             logger.info("BOSS Cookie已保存 (%d条)", len(self.cookies))
 
     def load_cookies(self) -> bool:
-        """加载Cookie并验证是否有效"""
+        """加载Cookie并验证是否有效
+
+        验证策略：
+        - code=0 → 有效
+        - code=1 或 message含"登录" → 确认过期，删除cookie文件
+        - 网络错误 / code=3(限流) / 其他非auth错误 → 保留cookie，下次重试
+        避免因网络抖动或限流误删有效cookie。
+        """
         path = self._cookie_path()
         if not os.path.exists(path):
             return False
@@ -450,15 +460,40 @@ class BossSpider:
                 return False
             # 快速验证：试调一次API
             result = self._api_call("Java", "100010000", 1)
-            if result and result.get("code") == 0:
+            if result is None:
+                # 网络错误 — 保留cookie，可能是临时问题
+                logger.warning("BOSS Cookie验证网络失败，保留Cookie(%d条, %.1f小时前)",
+                               len(self.cookies), age_h)
+                return True  # 乐观假设有效
+            code = result.get("code", -1)
+            if code == 0:
                 logger.info("BOSS Cookie有效 (%d条, %.1f小时前)", len(self.cookies), age_h)
                 return True
-            else:
-                logger.warning("BOSS Cookie已过期，删除")
+            elif code == 1:
+                # code=1 确认是登录过期
+                logger.warning("BOSS Cookie已过期(code=1)，删除 (%d条, %.1f小时前)",
+                               len(self.cookies), age_h)
                 os.remove(path)
                 self.cookies = {}
                 return False
-        except Exception:
+            else:
+                msg = result.get("message", "")[:60]
+                if code == 37:
+                    # code=37 环境异常 — 弹窗让用户人机验证
+                    logger.warning("BOSS环境异常(code=37)在Cookie验证时触发，弹窗等待用户操作...")
+                    if self._handle_verify("100010000", "Java"):
+                        logger.info("验证通过，Cookie已同步")
+                        return True
+                    else:
+                        logger.warning("验证超时/失败，保留Cookie文件继续")
+                        return True
+                else:
+                    # code=3(限流) 或其他非auth错误 — 不删除cookie
+                    logger.warning("BOSS Cookie验证返回code=%s msg=%s，保留Cookie",
+                                   code, msg)
+                    return True  # 乐观假设有效
+        except Exception as e:
+            logger.warning("BOSS Cookie加载异常: %s，保留文件", e)
             return False
 
     def _sync_cookies(self):
@@ -470,15 +505,15 @@ class BossSpider:
         self.save_cookies()
 
     def login(self) -> bool:
-        """打开浏览器弹窗登录BOSS直聘"""
+        """打开浏览器弹窗登录BOSS直聘（CLI用，含input等待）"""
         if not self._ensure_browser():
             return False
         try:
             start_url = 'https://www.zhipin.com/web/geek/jobs?city=101010100&query=Java'
             self.page.get(start_url)
-            time.sleep(3)
+            time.sleep(4)
             cur = self.page.url
-            if 'passport' in cur or 'web/user' in cur:
+            if 'passport' in cur or 'web/user' in cur or 'login' in cur:
                 logger.info("请在浏览器窗口中完成BOSS直聘登录")
                 print("\n" + "=" * 50)
                 print("请在浏览器窗口中完成BOSS直聘登录（手机号+验证码）")
@@ -487,6 +522,8 @@ class BossSpider:
                 input()
                 self.page.get(start_url)
                 time.sleep(3)
+            else:
+                logger.info("浏览器已有登录会话，自动同步Cookie")
             self._sync_cookies()
             if len(self.cookies) >= 3:
                 self.start_heartbeat()
@@ -541,6 +578,12 @@ class BossSpider:
         # 岗位编码：仅当用户在GUI中明确选择时才传递给API
         position_code = config.position_codes
 
+        logger.info("BOSS搜索: query=%s city=%s page=1-%d exp=%s degree=%s industry=%s salary=%s position=%s",
+                    query, city_code, min(config.max_pages, 4),
+                    exp_code or "-", degree_code or "-",
+                    industry_code or "-", salary_code or "-",
+                    position_code or "-")
+
         for page in range(1, min(config.max_pages + 1, 5)):
             time.sleep(random.uniform(5, 8))
             result = self._api_call(query, city_code, page, exp_code, degree_code,
@@ -548,15 +591,39 @@ class BossSpider:
                                     industry_code, salary_code, stage_code,
                                     position_code)
             if result is None:
+                logger.warning("BOSS API第%d页: 请求失败(None)", page)
                 break
-            if result.get("code") != 0:
-                logger.info("BOSS API返回code=%s, msg=%s, full=%s",
-                            result.get("code"), result.get("message", ""),
-                            str(result)[:300])
-                break
+            code = result.get("code", -1)
+            if code != 0:
+                msg = result.get("message", "")
+                logger.warning("BOSS API code=%s msg=%s", code, msg[:100])
+                # code=37: 环境异常，弹窗让用户人工验证后重试
+                if code == 37:
+                    if self._handle_verify(city_code, query):
+                        logger.info("验证后重试第%d页API调用...", page)
+                        time.sleep(random.uniform(3, 5))
+                        result = self._api_call(query, city_code, page,
+                                                exp_code, degree_code,
+                                                job_type_code, scale_code,
+                                                industry_code, salary_code,
+                                                stage_code, position_code)
+                        if result and result.get("code") == 0:
+                            pass  # 重试成功，继续处理
+                        else:
+                            logger.warning("验证后重试仍失败: code=%s",
+                                           result.get("code") if result else "None")
+                            break
+                    else:
+                        break
+                else:
+                    break
 
             job_list = result.get("zpData", {}).get("jobList", [])
             if not job_list:
+                zpdata_keys = list(result.get("zpData", {}).keys()) if isinstance(result.get("zpData"), dict) else "N/A"
+                logger.info("BOSS API第%d页: jobList为空, code=%s, zpData_keys=%s, full=%s",
+                            page, result.get("code"), zpdata_keys,
+                            str(result)[:500])
                 break
 
             for item in job_list:
@@ -605,76 +672,54 @@ class BossSpider:
                   job_type: str = "", scale: str = "",
                   industry: str = "", salary: str = "",
                   stage: str = "", position: str = "") -> dict | None:
-        """用raw socket POST调用BOSS搜索API"""
-        cookie_str = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
-        params = [('page', str(page)), ('pageSize', '30'), ('city', city),
-                   ('query', query), ('scene', '1')]
+        """调用BOSS搜索API"""
+        url = "https://www.zhipin.com/wapi/zpgeek/search/joblist.json"
+        cookie_str = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        params = {
+            "page": str(page), "pageSize": "30", "city": city,
+            "query": query, "scene": "1",
+        }
         if experience:
-            params.append(('experience', experience))
+            params["experience"] = experience
         if degree:
-            params.append(('degree', degree))
+            params["degree"] = degree
         if job_type:
-            params.append(('jobType', job_type))
+            params["jobType"] = job_type
         if scale:
-            params.append(('scale', scale))
+            params["scale"] = scale
         if industry:
-            params.append(('industry', industry))
+            params["industry"] = industry
         if salary:
-            params.append(('salary', salary))
+            params["salary"] = salary
         if stage:
-            params.append(('stage', stage))
+            params["stage"] = stage
         if position:
-            params.append(('position', position))
-        body = '&'.join(f'{quote(str(k))}={quote(str(v))}'
-                        for k, v in params)
-        encoded_query = quote(query)
-        host = 'www.zhipin.com'
+            params["position"] = position
 
-        raw = (
-            f'POST /wapi/zpgeek/search/joblist.json HTTP/1.1\r\n'
-            f'Host: {host}\r\n'
-            f'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n'
-            f'Content-Type: application/x-www-form-urlencoded\r\n'
-            f'Referer: https://www.zhipin.com/web/geek/jobs?city={city}&query={encoded_query}\r\n'
-            f'Cookie: {cookie_str}\r\n'
-            f'Content-Length: {len(body.encode())}\r\n'
-            f'Connection: close\r\n'
-            f'\r\n'
-            f'{body}'
-        )
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": f"https://www.zhipin.com/web/geek/jobs?city={city}&query={quote(query)}",
+            "Cookie": cookie_str,
+        }
 
-        sock = None
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(20)
-            ctx = ssl.create_default_context()
-            ssock = ctx.wrap_socket(sock, server_hostname=host)
-            ssock.connect((host, 443))
-            ssock.sendall(raw.encode())
-
-            response = b''
-            while True:
-                try:
-                    chunk = ssock.recv(4096)
-                    if not chunk:
-                        break
-                    response += chunk
-                except socket.timeout:
-                    break
-
-            header_end = response.find(b'\r\n\r\n')
-            if header_end == -1:
+            r = requests.post(url, data=params, headers=headers, timeout=20)
+            if r.status_code != 200:
+                logger.warning("BOSS API HTTP %d: %s", r.status_code, r.text[:300])
                 return None
-            resp_body = response[header_end + 4:]
-            return json.loads(resp_body.decode('utf-8', errors='replace'))
-        except Exception as e:
-            logger.warning("BOSS API请求异常: %s", e)
+            data = r.json()
+            code = data.get("code", -1)
+            if code != 0:
+                logger.warning("BOSS API code=%s msg=%s", code,
+                               data.get("message", "")[:100])
+            return data
+        except requests.RequestException as e:
+            logger.warning("BOSS API请求失败: %s", e)
             return None
-        finally:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        except json.JSONDecodeError as e:
+            logger.warning("BOSS API JSON解析失败: %s", e)
+            return None
 
     # ============ 心跳保活 ============
 
@@ -730,6 +775,36 @@ class BossSpider:
         if hasattr(self, '_heartbeat_stop'):
             self._heartbeat_stop.set()
 
+    def _handle_verify(self, city_code: str, query: str) -> bool:
+        """BOSS环境异常(code=37)时弹窗让用户人工验证，返回验证后Cookie是否更新"""
+        logger.info("[验证] 打开浏览器等待用户完成人机验证...")
+        if not self._ensure_browser(headless=False):
+            return False
+        try:
+            verify_url = (
+                f'https://www.zhipin.com/web/geek/jobs'
+                f'?city={city_code}&query={quote(query)}'
+            )
+            self.page.get(verify_url)
+            time.sleep(5)
+            # 等待用户手动完成验证（滑动/点击），最多等60秒
+            logger.info("[验证] 请在浏览器中完成人机验证，最多等待60秒...")
+            for i in range(12):
+                time.sleep(5)
+                # 检查是否已通过验证（页面恢复正常）
+                cur = self.page.url
+                if 'geek/jobs' in cur and 'passport' not in cur:
+                    logger.info("[验证] 页面已恢复正常，同步Cookie并启动心跳")
+                    self._sync_cookies()
+                    self.save_cookies()
+                    self.start_heartbeat()
+                    return True
+            logger.warning("[验证] 等待超时，未检测到验证通过")
+            return False
+        except Exception as e:
+            logger.warning("[验证] 异常: %s", e)
+            return False
+
     def close(self):
         self.stop_heartbeat()
         if self.page:
@@ -751,16 +826,36 @@ except Exception:
 _boss_spider: BossSpider | None = None
 
 
-def boss_login() -> bool:
-    """GUI调用的BOSS登录入口"""
+def boss_login() -> str:
+    """打开浏览器获取BOSS登录状态。
+
+    返回值:
+      'already_logged_in' — 浏览器已有有效会话，已自动保存Cookie
+      'need_login'        — 需要用户在浏览器中手动登录
+      'error'             — 浏览器启动失败
+    """
     global _boss_spider
     _boss_spider = BossSpider()
     if not _boss_spider._ensure_browser(headless=False):
-        return False
-    # 导航到搜索页触发登录
+        return "error"
     _boss_spider.page.get('https://www.zhipin.com/web/geek/jobs?city=101010100&query=Java')
-    time.sleep(2)
-    return True
+    time.sleep(4)
+    cur = _boss_spider.page.url
+    if 'passport' in cur or 'login' in cur:
+        logger.info("BOSS浏览器：需要手动登录 (url=%s)", cur[:80])
+        return "need_login"
+    else:
+        # 已登录 — 自动同步cookie，无需弹窗
+        logger.info("BOSS浏览器：检测到已有登录会话，自动同步Cookie")
+        _boss_spider._sync_cookies()
+        if len(_boss_spider.cookies) >= 3:
+            _boss_spider.save_cookies()
+            _boss_spider.start_heartbeat()
+            _boss_spider.close()
+            _boss_spider = None
+            return "already_logged_in"
+        else:
+            return "need_login"
 
 
 def boss_finish_login() -> bool:
@@ -790,6 +885,14 @@ def boss_has_cookies() -> bool:
     return os.path.exists(
         os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "data", "cookies_boss.json"))
+
+
+def boss_verify_cookies() -> bool:
+    """静默验证已保存的Cookie是否有效（不删除文件，不弹浏览器）"""
+    if not boss_has_cookies():
+        return False
+    b = BossSpider()
+    return b.load_cookies()
 
 
 # ============ 工具函数 ============

@@ -28,7 +28,11 @@ def jobs_to_dataframe(jobs: list[JobListing]) -> pd.DataFrame:
     } for j in jobs]
     df = pd.DataFrame(records)
     if df.empty:
-        return df
+        # 确保空DataFrame也有完整的列结构，防止后续代码KeyError
+        cols = ["title", "company", "location", "salary_min", "salary_max",
+                "salary_avg", "experience", "education", "company_scale",
+                "industry", "source", "job_type"]
+        return pd.DataFrame(columns=cols)
     # 过滤明显异常值：均薪 < 2k 或 > 150k/月
     df = df[(df["salary_avg"] >= 2) & (df["salary_avg"] <= 150)]
     return df
@@ -47,10 +51,10 @@ def clean_salary_data(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def compute_stats(values: np.ndarray, dimension: str = "", dim_value: str = "") -> SalaryStats:
+def compute_stats(values, dimension: str = "", dim_value: str = "") -> SalaryStats:
     """对一组薪资值计算统计指标"""
-    arr = np.array(values)
-    arr = arr[~np.isnan(arr)]
+    # pd.to_numeric 容错性强：处理 None、字符串、混合类型
+    arr = pd.to_numeric(pd.Series(values), errors='coerce').dropna().values
     if len(arr) == 0:
         return SalaryStats(0, 0, 0, 0, 0, 0, 0, 0, dimension, dim_value)
     return SalaryStats(
@@ -109,8 +113,10 @@ def trend_comparison(df: pd.DataFrame, config: SearchConfig) -> dict:
         "by_education": analyze_by_dimension(df, "education"),
         "by_scale": analyze_by_dimension(df, "company_scale"),
         "by_title": analyze_by_dimension(df, "title")[:15],
+        "by_industry": analyze_by_dimension(df, "industry"),
         "supply_demand": supply_demand_analysis(df),
         "summary_text": "",
+        "config": config,
     }
 
     # 生成文字摘要

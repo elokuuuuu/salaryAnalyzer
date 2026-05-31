@@ -16,7 +16,7 @@ class JobListing:
     education: str              # 学历要求
     company_scale: str = ""     # 公司规模
     industry: str = ""          # 所属行业
-    source: str = ""            # 来源平台 (boss_zhipin / zhaopin / calibrated)
+    source: str = ""            # 来源平台 (BOSS直聘 / 智联招聘)
     job_type: str = ""          # 求职类型 (全职/兼职/实习)
     crawl_time: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     salary_avg: float = 0.0     # 月薪均值(千元)，清洗后填充
@@ -61,4 +61,3 @@ class SearchConfig:
     industry_code: str = ""               # BOSS公司行业编码（从行业选择器选定）
     max_pages: int = 5                    # 最大抓取页数
     platforms: tuple = ("boss", "zhaopin")  # 抓取平台
-    use_mock: bool = True                 # 是否启用校准数据兜底

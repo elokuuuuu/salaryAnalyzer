@@ -1,4 +1,4 @@
-"""招聘数据抓取模块 — 智联招聘 Selenium + 校准数据降级"""
+"""招聘数据抓取模块 — 智联招聘 Selenium"""
 import json
 import random
 import time
@@ -14,11 +14,10 @@ from bs4 import BeautifulSoup
 from models import JobListing, SearchConfig
 from boss_scraper import _salary_in_range
 from config import (
-    USER_AGENTS, REQUEST_TIMEOUT, REQUEST_DELAY_MIN, REQUEST_DELAY_MAX,
-    MAX_RETRIES, CITY_SALARY_MULTIPLIER,
-    EXPERIENCE_MULTIPLIER, EDUCATION_MULTIPLIER, EXPERIENCE_LEVELS,
-    EDUCATION_LEVELS, COMPANY_TIERS, COMPANY_TYPES, COMPANY_TYPE_CODES,
-    get_company_names, get_job_titles, get_salary_range,
+    USER_AGENTS,
+    EXPERIENCE_LEVELS,
+    EDUCATION_LEVELS, COMPANY_TYPES, COMPANY_TYPE_CODES,
+    get_job_titles,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -142,7 +141,7 @@ class SeleniumZhaopinScraper:
     BASE_URL = "https://www.zhaopin.com/sou"
 
     CITY_CODES = {
-        "全国": "489", "北京": "530", "上海": "538", "广州": "738",
+        "全国": "489", "北京": "530", "上海": "538", "广州": "763",
         "深圳": "765", "杭州": "653", "成都": "801", "武汉": "736",
         "南京": "635", "西安": "854", "长沙": "749", "苏州": "639",
         "重庆": "551", "天津": "531", "郑州": "719", "东莞": "769",
@@ -693,85 +692,16 @@ def _extract_zhaopin_edu(text: str) -> str:
     return "学历不限"
 
 
-# ============ 校准数据引擎 ============
-
-class MockDataGenerator:
-    """基于行业薪资调查报告的校准模拟数据生成器"""
-
-    def generate(self, config: SearchConfig, count: int = 200) -> list[JobListing]:
-        jobs = []
-        industry = config.industry
-        region = config.region
-        city_mult = CITY_SALARY_MULTIPLIER.get(region, 0.88)
-        titles = get_job_titles(industry) if not config.keywords else [config.keywords]
-        companies = get_company_names(industry)
-        exp_levels_raw = list(config.experience_levels) if config.experience_levels else []
-        exp_levels = EXPERIENCE_LEVELS if (not exp_levels_raw or "经验不限" in exp_levels_raw) else exp_levels_raw
-        edu_levels_raw = list(config.education_levels) if config.education_levels else []
-        edu_levels = EDUCATION_LEVELS if (not edu_levels_raw or "学历不限" in edu_levels_raw) else edu_levels_raw
-        # 求职类型：有筛选用筛选值，否则随机分配
-        job_types_pool = ["全职", "全职", "全职", "实习", "校招", "兼职"]  # 全职权重高
-        tier_label_scale = [
-            ("头部企业", "10000人以上"),
-            ("中大型企业", "1000-9999人"),
-            ("成长型企业", "100-499人"),
-            ("初创/小型", "0-20人"),
-        ]
-        tier_labels = [t[0] for t in tier_label_scale]
-        tier_weights = [0.15, 0.35, 0.30, 0.20]
-
-        for _ in range(count):
-            title = random.choice(titles)
-            company = random.choice(companies)
-            exp = random.choice(exp_levels)
-            edu = random.choice(edu_levels)
-            tier_label = random.choices(tier_labels, weights=tier_weights)[0]
-            tier_mult = COMPANY_TIERS.get(tier_label, 1.0)
-            exp_mult = EXPERIENCE_MULTIPLIER.get(exp, 1.0)
-            edu_mult = EDUCATION_MULTIPLIER.get(edu, 1.0)
-            scale_label = dict(tier_label_scale).get(tier_label, "")
-
-            p25, p50, p75 = get_salary_range(industry, title)
-            center = p50 * city_mult * exp_mult * edu_mult * tier_mult
-            spread = (p75 - p25) / 2 * city_mult
-            avg_salary = random.gauss(center, spread)
-            avg_salary = max(3, min(120, avg_salary))
-
-            low = round(avg_salary * random.uniform(0.78, 0.88), 1)
-            high = round(avg_salary * random.uniform(1.12, 1.25), 1)
-
-            job_type = config.job_type if config.job_type and config.job_type != "不限" else random.choice(job_types_pool)
-
-            jobs.append(JobListing(
-                title=title, company=company, location=region,
-                salary_min=low, salary_max=high,
-                experience=exp, education=edu,
-                company_scale=scale_label,
-                industry=industry, source="校准数据",
-                job_type=job_type,
-            ))
-
-        logger.info("生成校准模拟数据 %d 条 (行业=%s, 城市=%s, 岗位数=%d)",
-                    count, industry, region, len(titles))
-        return jobs
-
-
 # ============ 统一入口 ============
 
 
 def scrape_jobs(config: SearchConfig) -> list[JobListing]:
-    """
-    抓取入口：
-    1. BOSS直聘 DrissionPage + API（需登录Cookie）
-    2. 智联招聘 Selenium 真实抓取（需登录Cookie）
-    3. 校准数据降级补充（可选）
-    """
+    """抓取入口：BOSS直聘 + 智联招聘"""
     all_jobs = []
     platforms = set(config.platforms)
     logger.info("=" * 40)
-    logger.info("抓取平台: %s, 校准数据兜底: %s", platforms, config.use_mock)
+    logger.info("抓取平台: %s", platforms)
 
-    # BOSS直聘 API抓取
     if "boss" in platforms:
         logger.info("BOSS直聘API抓取...")
         try:
@@ -783,7 +713,6 @@ def scrape_jobs(config: SearchConfig) -> list[JobListing]:
         except Exception as e:
             logger.warning("BOSS直聘抓取失败: %s", e)
 
-    # 智联Selenium抓取
     if "zhaopin" in platforms:
         logger.info("智联招聘Selenium抓取...")
         try:
@@ -793,17 +722,6 @@ def scrape_jobs(config: SearchConfig) -> list[JobListing]:
             logger.info("智联共抓取 %d 条", len(zp_jobs))
         except Exception as e:
             logger.warning("智联Selenium抓取失败: %s", e)
-
-    # 校准数据兜底（仅在启用且真实数据不足时）
-    if config.use_mock and len(all_jobs) == 0:
-        logger.info("真实数据为空，启用校准模拟数据...")
-        try:
-            mock_gen = MockDataGenerator()
-            mock_jobs = mock_gen.generate(config, count=200)
-            all_jobs.extend(mock_jobs)
-            logger.info("生成校准模拟数据 %d 条", len(mock_jobs))
-        except Exception as e:
-            logger.warning("校准数据生成失败: %s", e)
 
     # 本地薪资二次筛选（对全部来源生效）
     if config.salary_min > 0 or config.salary_max > 0:
@@ -816,3 +734,57 @@ def scrape_jobs(config: SearchConfig) -> list[JobListing]:
     logger.info("最终数据总量: %d 条", len(all_jobs))
     logger.info("=" * 40)
     return all_jobs
+
+
+def get_available_platforms(city: str,
+                            desired: list[str] | None = None
+                            ) -> list[str]:
+    """根据城市名返回实际可用的平台列表
+
+    检查城市在各平台是否有编码映射：
+    - BOSS: 通过 boss_scraper.get_city_code 检查（文件+硬编码，~400城市）
+    - 智联: 通过 SeleniumZhaopinScraper.CITY_CODES 检查（仅38城市）
+
+    如果城市只在BOSS有编码，智联将被自动排除。
+    返回的列表保证每个平台都支持该城市（或平台本身不依赖城市编码）。
+    """
+    if desired is None:
+        desired = ["boss", "zhaopin"]
+
+    # 检查BOSS是否支持该城市
+    boss_ok = False
+    if "boss" in desired:
+        from boss_scraper import get_city_code
+        boss_code = get_city_code(city)
+        # get_city_code 对未知城市返回 "100010000"（全国），视为不支持
+        city_exists_in_boss = False
+        try:
+            from boss_scraper import _CITY_CODES_FROM_FILE, CITY_CODES as BOSS_CITY_CODES
+            city_exists_in_boss = (
+                city in _CITY_CODES_FROM_FILE or
+                city in BOSS_CITY_CODES
+            )
+        except Exception:
+            pass
+        # 明确在城市列表中的才算支持，fallback到全国的不算
+        boss_ok = city_exists_in_boss or city == "全国"
+
+    # 检查智联是否支持该城市
+    zhaopin_ok = False
+    if "zhaopin" in desired:
+        zhaopin_ok = city in SeleniumZhaopinScraper.CITY_CODES
+
+    result = []
+    if "boss" in desired and (boss_ok or city == "全国"):
+        result.append("boss")
+    if "zhaopin" in desired and zhaopin_ok:
+        result.append("zhaopin")
+
+    if desired and not result:
+        # 都不支持时，fallback 到 BOSS（BOSS全国兜底）
+        result = ["boss"]
+
+    if result != desired:
+        logger.info("平台自动适配: 城市'%s' → %s (原请求: %s)",
+                     city, result, desired)
+    return result
