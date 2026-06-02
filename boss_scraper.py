@@ -395,30 +395,42 @@ class BossSpider:
         self.cookies = {}
         self._lock = threading.Lock()
 
+    # BOSS浏览器固定调试端口（避免每次auto_port产生不同端口）
+    _BOSS_DEBUG_PORT = 9527
+
     def _ensure_browser(self, headless: bool = False):
-        """启动或获取DrissionPage浏览器实例"""
+        """启动或获取DrissionPage浏览器实例（固定端口+持久化profile）"""
         if self.page is not None:
             return True
         try:
             from DrissionPage import ChromiumPage, ChromiumOptions
             co = ChromiumOptions()
             co.set_browser_path(EDGE_PATH)
-            co.set_argument('--no-sandbox')
             if headless:
                 co.set_argument('--headless')
             co.set_argument('--window-size', '1920,1080')
-            # 独立用户目录 + 自动端口，不与 Zhaopin Selenium 的 profile/9222 冲突
-            # 使用项目data下的持久化目录，保留BOSS登录状态，避免每次弹登录页
+            co.set_argument('--log-level=3')          # 只显示严重错误
+            co.set_argument('--disable-logging')       # 禁用Chrome日志
+            co.set_argument('--silent-debugger-extension-api')
+            # 持久化用户目录，保留BOSS登录状态
             import os as _os
             user_data = _os.path.join(_os.path.dirname(
                 _os.path.abspath(__file__)), "data", "boss_edge_profile")
             _os.makedirs(user_data, exist_ok=True)
             co.set_user_data_path(user_data)
-            co.auto_port()
+            # 固定调试端口，确保每次连接到同一个浏览器实例
+            try:
+                co.set_local_port(self._BOSS_DEBUG_PORT)
+            except Exception:
+                pass  # 端口已被占用则回退到auto
+                co.auto_port()
             self.page = ChromiumPage(co)
             self.page.run_cdp('Page.addScriptToEvaluateOnNewDocument', source='''
+                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
                 Object.defineProperty(navigator, 'deviceMemory', {value: 8});
                 Object.defineProperty(navigator, 'hardwareConcurrency', {value: 8});
+                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh']});
             ''')
             return True
         except Exception as e:
@@ -776,8 +788,13 @@ class BossSpider:
             self._heartbeat_stop.set()
 
     def _handle_verify(self, city_code: str, query: str) -> bool:
-        """BOSS环境异常(code=37)时弹窗让用户人工验证，返回验证后Cookie是否更新"""
-        logger.info("[验证] 打开浏览器等待用户完成人机验证...")
+        """BOSS环境异常(code=37)时弹窗让用户人工处理
+
+        不关闭浏览器——如果已有浏览器窗口则复用，只弹tkinter提示。
+        """
+        import tkinter.messagebox as mb
+        logger.info("[验证] 准备弹窗提示用户...")
+        # 确保浏览器存在且可见（已有则复用，不开新的）
         if not self._ensure_browser(headless=False):
             return False
         try:
@@ -786,20 +803,44 @@ class BossSpider:
                 f'?city={city_code}&query={quote(query)}'
             )
             self.page.get(verify_url)
-            time.sleep(5)
-            # 等待用户手动完成验证（滑动/点击），最多等60秒
-            logger.info("[验证] 请在浏览器中完成人机验证，最多等待60秒...")
+            time.sleep(4)
+            cur = self.page.url
+
+            if 'passport' in cur or 'login' in cur:
+                logger.warning("[验证] BOSS跳转到登录页，Cookie已过期")
+                mb.showinfo("BOSS直聘 — 需要重新登录",
+                    "Cookie 已过期，请在浏览器中重新登录 BOSS直聘。\n\n"
+                    "登录完成后点击「确定」继续。")
+                self.page.get(verify_url)
+                time.sleep(3)
+                self._sync_cookies()
+                self.save_cookies()
+                if len(self.cookies) >= 3:
+                    self.start_heartbeat()
+                    return True
+                mb.showwarning("BOSS直聘", "未检测到登录状态，请重试。")
+                return False
+
+            # 人机验证场景
+            logger.info("[验证] 等待用户完成人机验证...")
+            mb.showinfo("BOSS直聘 — 人机验证",
+                "请在浏览器中完成人机验证（滑动验证码等）。\n\n"
+                "验证通过后点击「确定」继续。")
+            # 等待一会儿确认
             for i in range(12):
                 time.sleep(5)
-                # 检查是否已通过验证（页面恢复正常）
-                cur = self.page.url
+                try:
+                    cur = self.page.url
+                except Exception:
+                    continue
                 if 'geek/jobs' in cur and 'passport' not in cur:
-                    logger.info("[验证] 页面已恢复正常，同步Cookie并启动心跳")
+                    logger.info("[验证] 页面已恢复正常，同步Cookie")
                     self._sync_cookies()
                     self.save_cookies()
                     self.start_heartbeat()
                     return True
-            logger.warning("[验证] 等待超时，未检测到验证通过")
+            logger.warning("[验证] 等待超时")
+            mb.showwarning("BOSS直聘", "验证等待超时，请重试。")
             return False
         except Exception as e:
             logger.warning("[验证] 异常: %s", e)

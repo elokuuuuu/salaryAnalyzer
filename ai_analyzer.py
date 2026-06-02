@@ -474,7 +474,7 @@ def chat(summary: dict, df, messages: list[dict], tools: list | None = None) -> 
             "model": "deepseek-chat",
             "messages": full_messages,
             "temperature": 0.7,
-            "max_tokens": 800,
+            "max_tokens": 2000,
         }
         if tools:
             kwargs["tools"] = tools

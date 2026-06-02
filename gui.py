@@ -19,7 +19,8 @@ from models import SearchConfig
 from config import (EXPERIENCE_LEVELS, EDUCATION_LEVELS,
                     JOB_TYPES, COMPANY_SCALES, FINANCING_STAGES,
                     COMPANY_TYPES)
-from scraper import scrape_jobs, start_login, finish_login, cancel_login, zhaopin_has_cookies
+from scraper import (scrape_jobs, start_login, finish_login, cancel_login,
+                      zhaopin_has_cookies, zhaopin_verify_cookies)
 from analyzer import (
     jobs_to_dataframe, clean_salary_data, percentile_analysis,
     trend_comparison, analyze_by_dimension, supply_demand_analysis,
@@ -249,6 +250,9 @@ class SalaryInsightApp:
                   foreground=[("readonly", T.WHITE)])
         self.root.option_add("*TCombobox*Listbox.background", T.CARD)
         self.root.option_add("*TCombobox*Listbox.foreground", T.WHITE)
+        # 全局文字选中色（柔和不刺眼）
+        self.root.option_add("*Text.selectBackground", "#c0d8f0")
+        self.root.option_add("*Text.selectForeground", T.WHITE)
         self.root.option_add("*TCombobox*Listbox.selectBackground", "#eff6ff")
         self.root.option_add("*TCombobox*Listbox.selectForeground", T.CYAN)
         self.root.option_add("*TCombobox*Listbox.font", FONT)
@@ -642,17 +646,15 @@ class SalaryInsightApp:
         self.result_notebook = ttk.Notebook(parent)
         self.result_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
 
-        # Tab 1: 数据详情
+        # Tab 1: AI 对话
+        self.chat_container = tk.Frame(self.result_notebook, bg=T.CARD)
+        self.result_notebook.add(self.chat_container, text="  AI 对话  ")
+        self._build_chat_panel()
+
+        # Tab 2: 数据详情
         self.table_container = tk.Frame(self.result_notebook, bg=T.CARD)
         self.result_notebook.add(self.table_container, text="  数据详情  ")
         self._build_table()
-
-        # Tab 2: 图表分析
-        self.chart_container = tk.Frame(self.result_notebook, bg=T.CARD)
-        self.result_notebook.add(self.chart_container, text="  图表分析  ")
-        tk.Label(self.chart_container, text="▯\n\n数据图表将在分析后显示",
-                 font=("Consolas", 24), fg=T.MUTED, bg=T.CARD,
-                 justify=tk.CENTER).pack(expand=True)
 
         # Tab 3: AI 洞察
         self.ai_container = tk.Frame(self.result_notebook, bg=T.CARD)
@@ -691,20 +693,22 @@ class SalaryInsightApp:
                                    "▮ AI 分析就绪\n\n勾选左侧「启用 DeepSeek AI」并配置 API Key\n分析完成后结果将在此展示")
         self.ai_result_text.configure(state=tk.DISABLED)
 
-        # Tab 4: AI 对话
-        self.chat_container = tk.Frame(self.result_notebook, bg=T.CARD)
-        self.result_notebook.add(self.chat_container, text="  AI 对话  ")
-        self._build_chat_panel()
+        # Tab 4: 图表分析
+        self.chart_container = tk.Frame(self.result_notebook, bg=T.CARD)
+        self.result_notebook.add(self.chart_container, text="  图表分析  ")
+        tk.Label(self.chart_container, text="▯\n\n数据图表将在分析后显示",
+                 font=("Consolas", 24), fg=T.MUTED, bg=T.CARD,
+                 justify=tk.CENTER).pack(expand=True)
 
-        # Tab 5: 帮助
-        help_tab = tk.Frame(self.result_notebook, bg=T.CARD)
-        self.result_notebook.add(help_tab, text="  帮助  ")
-        self._build_help(help_tab)
-
-        # Tab 6: 历史记录
+        # Tab 5: 历史记录
         self.history_tab = tk.Frame(self.result_notebook, bg=T.CARD)
         self.result_notebook.add(self.history_tab, text="  历史记录  ")
         self._build_history_tab()
+
+        # Tab 6: 帮助
+        help_tab = tk.Frame(self.result_notebook, bg=T.CARD)
+        self.result_notebook.add(help_tab, text="  帮助  ")
+        self._build_help(help_tab)
 
     def _build_table(self):
         cols = ("title", "company", "company_scale", "location", "salary_avg",
@@ -796,9 +800,18 @@ class SalaryInsightApp:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
+        def _on_mousewheel(ev):
+            # 防止滚出内容区域（空页面）
+            y0, y1 = cv.yview()
+            delta = -1 * (ev.delta / 120)
+            if delta < 0 and y0 <= 0:
+                return  # 已在顶部，不继续上滚
+            if delta > 0 and y1 >= 1:
+                return  # 已在底部，不继续下滚
+            cv.yview_scroll(int(delta), "units")
+
         def _bind_scroll(e):
-            cv.bind_all("<MouseWheel>",
-                        lambda ev: cv.yview_scroll(int(-1 * (ev.delta / 120)), "units"))
+            cv.bind_all("<MouseWheel>", _on_mousewheel)
         def _unbind_scroll(e):
             cv.unbind_all("<MouseWheel>")
         cv.bind("<Enter>", _bind_scroll)
@@ -869,35 +882,266 @@ class SalaryInsightApp:
             self.chat_input.insert(0, self._chat_placeholder)
             self.chat_input.configure(fg=T.MUTED)
 
+    def _render_markdown_text(self, text_widget: tk.Text, content: str,
+                              base_fg: str = T.GREY):
+        """将markdown内容渲染到Text组件（**粗体**、#标题、列表、代码块）"""
+        import re as _re
+        text_widget.tag_configure("m_bold", font=("Microsoft YaHei", 10, "bold"))
+        text_widget.tag_configure("m_h1", font=("Microsoft YaHei", 14, "bold"),
+                                  foreground=T.CYAN, spacing1=10, spacing3=4)
+        text_widget.tag_configure("m_h2", font=("Microsoft YaHei", 12, "bold"),
+                                  foreground=T.CYAN, spacing1=8, spacing3=3)
+        text_widget.tag_configure("m_h3", font=("Microsoft YaHei", 10, "bold"),
+                                  spacing1=6, spacing3=2)
+        text_widget.tag_configure("m_code", font=("Consolas", 9),
+                                  background="#2d2d2d", foreground="#e6e6e6")
+        text_widget.tag_configure("m_body", font=("Microsoft YaHei", 10),
+                                  foreground=base_fg)
+
+        in_code = False
+        for line in content.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_code = not in_code
+                text_widget.insert(tk.END, stripped + "\n", "m_code")
+                continue
+            if in_code:
+                text_widget.insert(tk.END, line + "\n", "m_code")
+                continue
+            if not stripped:
+                text_widget.insert(tk.END, "\n", "m_body")
+                continue
+            if stripped.startswith("### "):
+                text_widget.insert(tk.END, stripped[4:] + "\n", "m_h3")
+            elif stripped.startswith("## "):
+                text_widget.insert(tk.END, stripped[3:] + "\n", "m_h2")
+            elif stripped.startswith("# "):
+                text_widget.insert(tk.END, stripped[2:] + "\n", "m_h1")
+            elif _re.match(r"^[-*]\s", stripped):
+                text_widget.insert(tk.END, "  • " + stripped[2:] + "\n", "m_body")
+            elif _re.match(r"^\d+[\.\)]\s", stripped):
+                text_widget.insert(tk.END, stripped + "\n", "m_body")
+            elif "**" in stripped:
+                parts = _re.split(r"(\*\*.*?\*\*)", stripped)
+                for p in parts:
+                    if p.startswith("**") and p.endswith("**"):
+                        text_widget.insert(tk.END, p[2:-2], "m_bold")
+                    else:
+                        text_widget.insert(tk.END, p, "m_body")
+                text_widget.insert(tk.END, "\n")
+            else:
+                text_widget.insert(tk.END, stripped + "\n", "m_body")
+
+    @staticmethod
+    def _split_md_segments(text: str) -> list:
+        """将markdown文本按表格/普通文本分段，返回[(type, content), ...]"""
+        lines = text.split("\n")
+        segments = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if stripped.startswith("|") and stripped.endswith("|"):
+                table_lines = [stripped]
+                i += 1
+                while i < len(lines):
+                    s = lines[i].strip()
+                    if s.startswith("|") and s.endswith("|"):
+                        table_lines.append(s)
+                        i += 1
+                    else:
+                        break
+                has_sep = any(
+                    all(c.strip() and all(ch in '-:' for ch in c.strip())
+                        for c in tl.split("|")[1:-1] if c.strip())
+                    for tl in table_lines
+                )
+                if len(table_lines) >= 2 and has_sep:
+                    segments.append(("table", table_lines))
+                else:
+                    segments.append(("text", "\n".join(table_lines)))
+                continue
+            text_lines = []
+            while i < len(lines):
+                s = lines[i].strip()
+                if s.startswith("|") and s.endswith("|"):
+                    break
+                text_lines.append(lines[i])
+                i += 1
+            if text_lines:
+                segments.append(("text", "\n".join(text_lines)))
+        return segments
+
+    def _render_table_treeview(self, parent: tk.Frame, table_lines: list):
+        """用ttk.Treeview渲染markdown表格（原生表格组件，无对齐问题）"""
+        if len(table_lines) < 2:
+            return
+        rows = []
+        col_count = 0
+        for tl in table_lines:
+            cells = [c.strip() for c in tl.split("|")[1:-1]]
+            col_count = max(col_count, len(cells))
+            rows.append(cells)
+
+        header = rows[0]
+        data_start = 1
+        for ri in range(1, len(rows)):
+            r = rows[ri]
+            if all(c and all(ch in '-:' for ch in c) for c in r if c):
+                data_start = ri + 1
+                break
+        data_rows = rows[data_start:]
+        if not data_rows:
+            return
+
+        col_names = [header[ci] if ci < len(header) else f"c{ci}" for ci in range(col_count)]
+        col_ids = [f"t{id(self):x}_{ci}" for ci in range(col_count)]
+
+        container = tk.Frame(parent, bg=T.CARD, padx=12, pady=4)
+        container.pack(fill=tk.X)
+
+        tree = ttk.Treeview(container, columns=col_ids, show="headings",
+                            height=min(len(data_rows) + 1, 12))
+        for ci, (cname, cid) in enumerate(zip(col_names, col_ids)):
+            tree.heading(cid, text=cname)
+            max_w = len(cname)
+            for row in data_rows:
+                if ci < len(row):
+                    max_w = max(max_w, sum(2 if ord(ch) > 127 else 1 for ch in row[ci]))
+            tree.column(cid, width=max(60, min(max_w * 8 + 20, 280)), anchor="center")
+
+        style = ttk.Style()
+        style.configure("Treeview", font=("Microsoft YaHei", 9), rowheight=26)
+        style.configure("Treeview.Heading", font=("Microsoft YaHei", 9, "bold"))
+
+        for row in data_rows:
+            vals = [row[ci] if ci < len(row) else "" for ci in range(col_count)]
+            tree.insert("", tk.END, values=vals)
+
+        tree.pack(fill=tk.X)
+
     def _add_chat_bubble(self, role: str, text: str):
-        """添加聊天气泡到消息区域"""
+        """添加聊天气泡（文本=tk.Text+markdown，表格=ttk.Treeview）
+
+        AI消息右侧附带复制按钮。"""
+        if not text:
+            return  # 空内容不渲染
+
         bubble = tk.Frame(self.chat_msg_frame, bg=T.CARD, padx=6, pady=3)
         bubble.pack(fill=tk.X, padx=8, pady=2)
 
         if role == "user":
-            tag_color = T.CYAN
-            label_text = "▎ 你"
+            tag_color, label_text = T.CYAN, "▎ 你"
         elif role == "系统":
-            tag_color = T.GREEN
-            label_text = "▎ 系统"
+            tag_color, label_text = T.GREEN, "▎ 系统"
         else:
-            tag_color = T.AMBER
-            label_text = "▎ AI"
+            tag_color, label_text = T.AMBER, "▎ AI"
 
-        header = tk.Label(bubble, text=label_text,
-                          font=("Microsoft YaHei", 10, "bold"),
-                          fg=tag_color, bg=T.CARD, anchor=tk.W)
-        header.pack(fill=tk.X)
+        # 头部行：标签 + 复制按钮
+        header_frame = tk.Frame(bubble, bg=T.CARD)
+        header_frame.pack(fill=tk.X)
+        tk.Label(header_frame, text=label_text, font=("Microsoft YaHei", 10, "bold"),
+                 fg=tag_color, bg=T.CARD, anchor=tk.W).pack(side=tk.LEFT)
 
-        msg = tk.Message(bubble, text=text,
-                         font=("Microsoft YaHei", 10),
-                         fg=T.GREY, bg=T.CARD,
-                         width=600,
-                         justify=tk.LEFT)
-        msg.pack(fill=tk.X, padx=(12, 0))
+        # AI消息添加复制按钮
+        if role != "user" and role != "系统":
+            copy_btn = tk.Label(header_frame, text="📋", font=("Microsoft YaHei", 8),
+                               fg=T.MUTED, bg=T.CARD, cursor="hand2", padx=6)
+            copy_btn.pack(side=tk.RIGHT)
+            copy_btn.bind("<Button-1>", lambda e, t=text: self._copy_to_clipboard(t))
+            copy_btn.bind("<Enter>", lambda e, b=copy_btn: b.configure(fg=T.CYAN))
+            copy_btn.bind("<Leave>", lambda e, b=copy_btn: b.configure(fg=T.MUTED))
 
-        # auto-scroll
+        # 按表格/文本分段
+        segments = self._split_md_segments(text)
+        for seg_type, seg_content in segments:
+            if seg_type == "table":
+                self._render_table_treeview(bubble, seg_content)
+            else:
+                if not seg_content.strip():
+                    continue  # 跳过空白段
+                lc = seg_content.count("\n") + 1
+                ml = max((len(l) for l in seg_content.split("\n")), default=20)
+                # 高度=实际行数，不设上限，消息完全展开不滚动
+                tw = tk.Text(bubble, bg=T.CARD, fg=T.GREY,
+                             font=("Microsoft YaHei", 10),
+                             wrap=tk.WORD, relief=tk.FLAT,
+                             borderwidth=0, highlightthickness=0,
+                             width=min(max(ml // 2 + 2, 20), 80),
+                             height=lc,
+                             padx=12, pady=6)
+                tw.pack(fill=tk.X, expand=True)
+                # 禁止Text内部滚动，滚轮事件转发给父Canvas
+                tw.bind("<MouseWheel>", lambda e: self._scroll_chat_canvas(e))
+                self._render_markdown_text(tw, seg_content, base_fg=T.GREY)
+                tw.configure(state=tk.DISABLED)
+
         bubble.after(100, lambda: self.chat_msg_frame.master.yview_moveto(1.0))
+
+    @staticmethod
+    def _scroll_chat_canvas(event):
+        """将Text内的滚轮事件转发给外层Canvas滚动（防止滚入空白）"""
+        w = event.widget
+        while w:
+            if isinstance(w, tk.Canvas):
+                y0, y1 = w.yview()
+                delta = -1 * (event.delta / 120)
+                if delta < 0 and y0 <= 0:
+                    return "break"  # 已在顶部
+                if delta > 0 and y1 >= 1:
+                    return "break"  # 已在底部
+                w.yview_scroll(int(delta), "units")
+                return "break"
+            w = w.master
+        return "break"
+
+    @staticmethod
+    def _copy_to_clipboard(text: str):
+        """复制文本到剪贴板"""
+        try:
+            import tkinter as tk_root
+            root = tk_root._default_root
+            if root:
+                root.clipboard_clear()
+                root.clipboard_append(text)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _validate_chat_messages(messages: list) -> list:
+        """确保 tool_calls 都有对应 tool 响应，截断不完整回合
+
+        防止API 400错误: "An assistant message with 'tool_calls' must be
+        followed by tool messages responding to each 'tool_call_id'."
+        """
+        pending_tool_ids: set = set()
+        valid = []
+        for msg in messages:
+            role = msg.get("role", "")
+            if role == "assistant" and msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    pending_tool_ids.add(tc.get("id", ""))
+                valid.append(msg)
+            elif role == "tool":
+                tid = msg.get("tool_call_id", "")
+                if tid in pending_tool_ids:
+                    pending_tool_ids.discard(tid)
+                    valid.append(msg)
+                # 孤儿tool消息（无对应tool_call）直接丢弃
+            else:
+                valid.append(msg)
+        # 如果有未完成的 tool_calls，截断到该消息之前
+        if pending_tool_ids:
+            for i in range(len(valid) - 1, -1, -1):
+                m = valid[i]
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    for tc in m["tool_calls"]:
+                        if tc.get("id", "") in pending_tool_ids:
+                            logger.warning(
+                                "截断未完成的tool_calls回合(含%d个未响应工具调用)",
+                                len(pending_tool_ids))
+                            return valid[:i]
+        return valid
 
     def _send_chat_message(self):
         """发送聊天消息"""
@@ -921,17 +1165,19 @@ class SalaryInsightApp:
         threading.Thread(target=self._do_chat, args=(text,), daemon=True).start()
 
     def _do_chat(self, user_text: str):
-        """后台执行AI对话，支持工具调用"""
+        """后台执行AI对话，支持多轮工具调用"""
         try:
+            # 校验消息列表，防止未完成的tool_calls导致API 400错误
+            self.chat_messages = self._validate_chat_messages(self.chat_messages)
             result = ai_chat(self.summary, self.df, self.chat_messages,
                              tools=[SEARCH_TOOL])
 
             tool_calls = result.get("tool_calls")
             if tool_calls:
-                # AI 要执行搜索
+                # AI 要执行搜索（支持多工具调用：对比多个城市等）
                 tc = tool_calls[0]
                 args = json.loads(tc["arguments"]) if isinstance(tc["arguments"], str) else tc["arguments"]
-                self.root.after(0, lambda: self._on_chat_search(tc, args))
+                self.root.after(0, lambda: self._on_chat_search(tc, args, pending_tool_calls=tool_calls[1:]))
                 return
 
             reply = result.get("message", "")
@@ -941,186 +1187,212 @@ class SalaryInsightApp:
             err_msg = str(e)
             self.root.after(0, lambda msg=err_msg: self._on_chat_done(f"对话失败: {msg}"))
 
-    def _on_chat_search(self, tool_call: dict, args: dict):
-        """AI请求搜索，在聊天中展示搜索状态并执行"""
-        # ── 参数归一化（修正AI传入的不规范值） ──
+    def _on_chat_search(self, tool_call: dict, args: dict, pending_tool_calls: list | None = None):
+        """AI请求搜索，在聊天中展示搜索状态并执行（支持多工具调用）"""
         normalized = _normalize_search_args(args)
         kw = normalized["keywords"]
         region = normalized["region"]
-        exp = normalized["experience"]
-        edu = normalized["education"]
 
-        # 记录AI原始参数 vs 归一化后
         logger.info("TOOL CALL args: 原始=%s → 归一化=%s", args, normalized)
 
         self._add_chat_bubble("AI",
             f"收到，正在搜索「{kw}」— {region} ...")
 
-        # 添加 assistant 消息（含 tool_call，使用归一化后参数）
+        # 收集所有 tool_calls
+        all_tc = [tool_call]
+        if pending_tool_calls:
+            all_tc.extend(pending_tool_calls)
+
+        # 构建 tool_calls 列表
+        tc_list = []
+        for tc in all_tc:
+            a = _normalize_search_args(
+                json.loads(tc["arguments"]) if isinstance(tc["arguments"], str) else tc["arguments"])
+            tc_list.append({
+                "id": tc["id"],
+                "type": "function",
+                "function": {
+                    "name": tc["name"],
+                    "arguments": json.dumps(a, ensure_ascii=False),
+                }
+            })
         self.chat_messages.append({
             "role": "assistant",
             "content": None,
-            "tool_calls": [{
-                "id": tool_call["id"],
-                "type": "function",
-                "function": {
-                    "name": tool_call["name"],
-                    "arguments": json.dumps(normalized, ensure_ascii=False),
-                }
-            }]
+            "tool_calls": tc_list,
         })
 
-        # 后台执行搜索（传归一化后的值）
+        # 后台执行搜索
         threading.Thread(target=self._do_chat_search,
-                         args=(tool_call, normalized, kw, region, exp, edu),
+                         args=(all_tc,),
                          daemon=True).start()
 
-    def _do_chat_search(self, tool_call: dict, args: dict,
-                         kw: str, region: str, exp: str, edu: str):
-        """执行AI触发的搜索，并将结果返回AI分析"""
+    def _execute_one_search(self, tool_call: dict) -> tuple:
+        """执行单次搜索，返回 (tool_call, result_text, jobs, df, summary)"""
+        args = _normalize_search_args(
+            json.loads(tool_call["arguments"]) if isinstance(tool_call["arguments"], str)
+            else tool_call["arguments"])
+        kw = args["keywords"]
+        region = args["region"]
+        exp = args["experience"]
+        edu = args["education"]
+
+        from scraper import scrape_jobs, get_available_platforms
+        from analyzer import jobs_to_dataframe, clean_salary_data, trend_comparison
+        from models import SearchConfig
+        from reporter import generate_all_charts
+
+        exp_tuple = () if exp in ("经验不限", "") else (exp,)
+        edu_tuple = () if edu in ("学历不限", "") else (edu,)
+
+        industry = getattr(self, 'industry_var', None)
+        industry_str = industry.get() if industry else ""
+        if industry_str in ("不限", ""):
+            industry_str = ""
+
+        platforms = []
+        if self.search_mode in ("boss", "combined"):
+            platforms.append("boss")
+        if self.search_mode in ("zhaopin", "combined"):
+            platforms.append("zhaopin")
+        if not platforms:
+            platforms = ["boss", "zhaopin"]
+        platforms = get_available_platforms(region, platforms)
+
+        config = SearchConfig(
+            keywords=kw, industry=industry_str, region=region,
+            experience_levels=exp_tuple, education_levels=edu_tuple,
+            max_pages=2, platforms=tuple(platforms),
+        )
+
+        self.root.after(0, lambda: self.status_var.set(f"CHAT SEARCH: {kw} @ {region}..."))
+
+        jobs = scrape_jobs(config)
+        df = jobs_to_dataframe(jobs)
+        df = clean_salary_data(df)
+        summary = trend_comparison(df, config)
+        charts = generate_all_charts(df)
+
+        self.df = df
+        self.summary = summary
+        self.charts = charts
+
+        from boss_scraper import get_city_code as boss_city_code
+        from scraper import SeleniumZhaopinScraper
+        overall = summary.get("overall", None)
+        boss_count = len([j for j in jobs if j.source == "BOSS直聘"])
+        zp_count = len([j for j in jobs if j.source == "智联招聘"])
+        zp_city = SeleniumZhaopinScraper.CITY_CODES.get(region, "?")
+        boss_cc = boss_city_code(region)
+
+        mapping_text = (
+            f"搜索参数映射：\n"
+            f"  关键词: \"{kw}\"\n"
+            f"  城市: \"{region}\" → BOSS编码: {boss_cc} / 智联编码: jl{zp_city}\n"
+            f"  经验: {exp if exp else '不限(未筛选)'}\n"
+            f"  学历: {edu if edu else '不限(未筛选)'}\n"
+            f"  平台: {' + '.join(platforms) if platforms else '全部'}\n"
+            f"  页数: 2"
+        )
+
+        if overall and overall.count > 0:
+            parts = [f"共 {overall.count} 条"]
+            if boss_count > 0:
+                parts.append(f"BOSS: {boss_count}条")
+            if zp_count > 0:
+                parts.append(f"智联: {zp_count}条")
+            result_text = (
+                f"{mapping_text}\n\n"
+                f"搜索结果：{' / '.join(parts)}。"
+                f"均薪 {overall.mean}K，中位 {overall.median}K，"
+                f"P25={overall.p25}K，P75={overall.p75}K。"
+            )
+        else:
+            hints = ["→ 编码映射正确，但无匹配结果",
+                     "→ 可尝试：缩短关键词、放宽筛选条件、更换城市"]
+            result_text = f"{mapping_text}\n\n搜索结果：0 条。\n" + "\n".join(hints)
+
+        return tool_call, result_text, jobs, df, summary
+
+    def _do_chat_search(self, all_tool_calls: list):
+        """执行AI触发的搜索，支持多轮工具调用
+
+        流程：执行所有搜索 → 添加tool结果 → 调AI → 如有新tool_calls则循环
+        """
         try:
-            from scraper import scrape_jobs
-            from analyzer import jobs_to_dataframe, clean_salary_data, trend_comparison
             from models import SearchConfig
             from reporter import generate_all_charts
+            from history import save_search
 
-            # "经验不限"/"学历不限" → 不限定筛选 = 空tuple
-            exp_tuple = () if exp in ("经验不限", "") else (exp,)
-            edu_tuple = () if edu in ("学历不限", "") else (edu,)
-
-            logger.info("CHAT SEARCH 参数: kw=%s region=%s exp=%s(%s) edu=%s(%s)",
-                        kw, region, exp, exp_tuple, edu, edu_tuple)
-
-            industry = getattr(self, 'industry_var', None)
-            industry_str = industry.get() if industry else ""
-            if industry_str in ("不限", ""):
-                industry_str = ""  # 不限定行业，避免无效code导致0结果
-
-            # 遵循用户选择的平台模式（自动过滤不支持该城市的平台）
-            platforms = []
-            if self.search_mode in ("boss", "combined"):
-                platforms.append("boss")
-            if self.search_mode in ("zhaopin", "combined"):
-                platforms.append("zhaopin")
-            if not platforms:
-                platforms = ["boss", "zhaopin"]
-            # 根据城市编码可用性自动适配
-            from scraper import get_available_platforms
-            platforms = get_available_platforms(region, platforms)
-
-            config = SearchConfig(
-                keywords=kw,
-                industry=industry_str,
-                region=region,
-                experience_levels=exp_tuple,
-                education_levels=edu_tuple,
-                max_pages=2,
-                platforms=tuple(platforms),
-            )
-
-            self.root.after(0,
-                lambda: self.status_var.set(f"CHAT SEARCH: {kw} @ {region}..."))
-
-            jobs = scrape_jobs(config)
-            df = jobs_to_dataframe(jobs)
-            df = clean_salary_data(df)
-            summary = trend_comparison(df, config)
-            charts = generate_all_charts(df)
-
-            # 更新全局数据
-            self.df = df
-            self.summary = summary
-            self.charts = charts
-
-            # ── 保存搜索历史（含对话记录） ──
-            self.current_session_id = None
-            try:
-                from history import save_search
-                sid = save_search(config, jobs, summary, source='chat',
-                                  chat_messages=list(self.chat_messages))
-                if sid:
-                    self.current_session_id = sid
-            except Exception:
-                pass  # 历史保存失败不应影响主流程
+            # ── 执行所有搜索 ──
+            for tc in all_tool_calls:
+                _, result_text, jobs, _df, summary = self._execute_one_search(tc)
+                self.root.after(0, lambda t=result_text: self._add_chat_bubble("系统", t))
+                self.chat_messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": result_text,
+                })
+                try:
+                    cfg = summary.get("config", SearchConfig(keywords="", region="全国"))
+                    save_search(cfg, jobs, summary, source='chat',
+                                chat_messages=list(self.chat_messages))
+                except Exception:
+                    pass
 
             self.root.after(0, self._update_summary)
             self.root.after(0, self._update_chart)
             self.root.after(0, self._update_table)
-            # 刷新历史列表
-            self.root.after(0,
-                lambda: self._load_history_list(
-                    keyword=self.history_filter_var.get()))
+            self.root.after(0, lambda: self._load_history_list(
+                keyword=self.history_filter_var.get()))
 
-            overall = summary.get("overall", None)
-            # 统计各平台来源数量
-            boss_count = len([j for j in jobs if j.source == "BOSS直聘"])
-            zp_count = len([j for j in jobs if j.source == "智联招聘"])
+            # ── 循环：调AI → 处理新的tool_calls → 直到无更多工具调用 ──
+            max_rounds = 3
+            for _ in range(max_rounds):
+                self.chat_messages = self._validate_chat_messages(self.chat_messages)
+                self.root.after(0, lambda: self.status_var.set("CHAT AI ANALYZING..."))
+                result = ai_chat(self.summary, self.df, self.chat_messages,
+                                 tools=[SEARCH_TOOL])
 
-            # 构建参数映射说明（让AI知道实际使用的编码）
-            from boss_scraper import get_city_code as boss_city_code
-            from scraper import SeleniumZhaopinScraper
-            zp_city = SeleniumZhaopinScraper.CITY_CODES.get(region, "?")
-            boss_cc = boss_city_code(region)
+                new_tc = result.get("tool_calls")
+                if not new_tc:
+                    reply = result.get("message", "") if isinstance(result, dict) else str(result)
+                    self.chat_messages.append({"role": "assistant", "content": reply})
+                    self.root.after(0, lambda r=reply: self._on_chat_done(r))
+                    return
 
-            mapping_lines = [
-                f"搜索参数映射：",
-                f"  关键词: \"{kw}\"",
-                f"  城市: \"{region}\" → BOSS编码: {boss_cc} / 智联编码: jl{zp_city}",
-                f"  经验: {exp if exp else '不限(未筛选)'}",
-                f"  学历: {edu if edu else '不限(未筛选)'}",
-                f"  平台: {' + '.join(platforms) if platforms else '全部'}",
-                f"  页数: 2",
-            ]
-            mapping_text = "\n".join(mapping_lines)
+                logger.info("AI请求第%d轮搜索 (%d个工具调用)", _ + 2, len(new_tc))
+                tc_list = []
+                for tc in new_tc:
+                    a = _normalize_search_args(
+                        json.loads(tc["arguments"]) if isinstance(tc["arguments"], str)
+                        else tc["arguments"])
+                    tc_list.append({
+                        "id": tc["id"], "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(a, ensure_ascii=False),
+                        }
+                    })
+                    self.root.after(0,
+                        lambda a=a: self._add_chat_bubble(
+                            "AI", f"收到，正在搜索「{a['keywords']}」— {a['region']} ..."))
 
-            if overall and overall.count > 0:
-                parts = [f"共 {overall.count} 条"]
-                if boss_count > 0:
-                    parts.append(f"BOSS: {boss_count}条")
-                if zp_count > 0:
-                    parts.append(f"智联: {zp_count}条")
-                search_result_text = (
-                    f"{mapping_text}\n\n"
-                    f"搜索结果：{' / '.join(parts)}。"
-                    f"均薪 {overall.mean}K，中位 {overall.median}K，"
-                    f"P25={overall.p25}K，P75={overall.p75}K。"
-                )
-                if boss_count == 0 and "boss" in platforms:
-                    search_result_text += "\n⚠ BOSS直聘返回0条（编码正确但无匹配岗位，或需重新登录）"
-                if zp_count == 0 and "zhaopin" in platforms:
-                    search_result_text += "\n⚠ 智联招聘返回0条（编码正确但无匹配岗位，或需重新登录）"
-            else:
-                hints = []
-                if "boss" in platforms and not boss_has_cookies():
-                    hints.append("→ BOSS未登录，请在主界面点击「登录BOSS」")
-                if "zhaopin" in platforms and not zhaopin_has_cookies():
-                    hints.append("→ 智联未登录，请在主界面点击「登录智联」")
-                if not hints:
-                    hints.append("→ 编码映射正确，但两平台均无匹配结果")
-                    hints.append("→ 可尝试：缩短关键词、放宽筛选条件、更换城市")
-                hint_text = "\n".join(hints)
-                search_result_text = (
-                    f"{mapping_text}\n\n"
-                    f"搜索结果：0 条。\n{hint_text}"
-                )
+                self.chat_messages.append({
+                    "role": "assistant", "content": None, "tool_calls": tc_list,
+                })
 
-            self.root.after(0,
-                lambda: self._add_chat_bubble("系统", search_result_text))
-            self.root.after(0,
-                lambda: self.status_var.set("CHAT AI ANALYZING..."))
+                for tc in new_tc:
+                    _, rt, _, _, _ = self._execute_one_search(tc)
+                    self.root.after(0, lambda t=rt: self._add_chat_bubble("系统", t))
+                    self.chat_messages.append({
+                        "role": "tool", "tool_call_id": tc["id"], "content": rt,
+                    })
 
-            # 添加工具结果到对话历史
-            self.chat_messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call["id"],
-                "content": search_result_text,
-            })
-
-            # 再调 AI 进行分析
-            result2 = ai_chat(self.summary, self.df, self.chat_messages)
-            reply = result2.get("message", "") if isinstance(result2, dict) else str(result2)
+            reply = "分析已完成多轮，为避免循环，请提出更具体的问题。"
             self.chat_messages.append({"role": "assistant", "content": reply})
             self.root.after(0, lambda: self._on_chat_done(reply))
+
         except Exception as e:
             err_msg = str(e)
             logger.error("Chat search failed: %s", err_msg)
@@ -1140,18 +1412,34 @@ class SalaryInsightApp:
                                  lambda e: self._chat_send_btn.configure(bg=T.CYAN))
 
     def _clear_chat_panel(self):
-        """清空对话面板（搜索开始时调用）"""
+        """清空对话面板"""
         for w in self.chat_msg_frame.winfo_children():
             w.destroy()
-        # 重置输入框
         self.chat_input.configure(state=tk.NORMAL)
         self.chat_input.delete(0, tk.END)
         self.chat_input.insert(0, self._chat_placeholder)
         self.chat_input.configure(fg=T.MUTED)
-        self._add_chat_bubble(
-            "AI",
-            "数据正在抓取中，请稍候...",
-        )
+
+    def _rebuild_chat_panel(self):
+        """从 self.chat_messages 重建全部聊天气泡"""
+        for w in self.chat_msg_frame.winfo_children():
+            w.destroy()
+        for msg in self.chat_messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if role == "tool":
+                continue  # 工具消息不展示
+            if role == "user":
+                self._add_chat_bubble("user", content or "")
+            elif role == "assistant":
+                # 跳过纯tool_calls消息（content为None）
+                if content:
+                    self._add_chat_bubble("AI", content)
+            elif role == "system":
+                if content:
+                    self._add_chat_bubble("系统", content)
+        # 滚动到底部
+        self.chat_msg_frame.master.yview_moveto(1.0)
 
     def _update_chat_welcome(self):
         """基于当前分析数据生成有针对性的开场提问"""
@@ -1263,17 +1551,21 @@ class SalaryInsightApp:
         label = "BOSS直聘" if is_boss else "智联招聘"
 
         # ── "刷新"模式：先静默验证Cookie，有效则不需要浏览器 ──
-        if is_boss and boss_has_cookies():
-            if boss_verify_cookies():
+        has_cookies = boss_has_cookies() if is_boss else zhaopin_has_cookies()
+        verify_fn = boss_verify_cookies if is_boss else zhaopin_verify_cookies
+        login_fn = boss_login if is_boss else start_login
+
+        if has_cookies:
+            if verify_fn():
                 self._refresh_login_status()
                 self.status_var.set(f"{label} Cookie有效 ✓")
                 return
             else:
-                # Cookie已过期，提示用户重新登录
                 if not messagebox.askyesno(
                         f"{label} Cookie已过期",
-                        "保存的登录状态已失效，需要重新登录BOSS直聘。\n\n"
-                        "是否现在打开浏览器进行登录？"):
+                        f"保存的登录状态已失效，需要刷新{label}登录。\n\n"
+                        "浏览器打开后，只需浏览几下页面即可刷新Cookie，\n"
+                        "无需重新输入账号密码。是否现在打开浏览器？"):
                     return
 
         for btn in self._login_btns.values():
@@ -1281,29 +1573,19 @@ class SalaryInsightApp:
         self.status_var.set(f"启动 {label} 登录...")
 
         def _run():
-            if is_boss:
-                result = boss_login()
-                if result == "error" or result is False:
-                    self.root.after(0,
-                        lambda: self._on_login_fail(site, "浏览器启动失败"))
-                    return
-                elif result == "already_logged_in":
-                    # 浏览器已有有效会话，自动同步完成，无需弹窗
-                    self.root.after(0, self._refresh_login_status)
-                    self.root.after(0,
-                        lambda: self.status_var.set(f"{label} 已自动同步 ✓"))
-                    return
-                # result == "need_login" — 需要用户手动登录
+            result = login_fn()
+            if result == "error" or result is False:
                 self.root.after(0,
-                    lambda: self._show_login_dialog(site, label, is_boss))
-            else:
-                ok = start_login(site)
-                if not ok:
-                    self.root.after(0,
-                        lambda: self._on_login_fail(site, "浏览器启动失败"))
-                    return
+                    lambda: self._on_login_fail(site, "浏览器启动失败"))
+                return
+            elif result == "already_logged_in":
+                self.root.after(0, self._refresh_login_status)
                 self.root.after(0,
-                    lambda: self._show_login_dialog(site, label, is_boss))
+                    lambda: self.status_var.set(f"{label} 已自动同步 ✓"))
+                return
+            # result == "need_login" — 需要用户手动登录
+            self.root.after(0,
+                lambda: self._show_login_dialog(site, label, is_boss))
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -1886,10 +2168,7 @@ class SalaryInsightApp:
 
     def _do_search(self, config):
         try:
-            # 清空历史对话
-            self.chat_messages = []
-            self.root.after(0, self._clear_chat_panel)
-
+            # 不再清空AI对话——用户可在AI对话tab继续保持对话
             jobs = scrape_jobs(config)
             df = jobs_to_dataframe(jobs)
             df = clean_salary_data(df)
@@ -1934,8 +2213,8 @@ class SalaryInsightApp:
         if self.ai_result and not self.ai_result.startswith("错误"):
             self._show_ai_result(self.ai_result)
 
-        # 更新AI对话面板
-        if not self.df.empty:
+        # 仅在无对话历史时显示欢迎提问（有对话则不打扰）
+        if not self.df.empty and not self.chat_messages:
             self._update_chat_welcome()
 
         # 刷新历史列表（新搜索已保存）
@@ -2353,9 +2632,9 @@ class SalaryInsightApp:
 
         sid = row["id"]
 
-        # 整行点击 → 加载
+        # 整行点击 → 弹窗查看详情（不替换当前会话）
         def _on_click(e=None, _sid=sid):
-            self._load_history(_sid)
+            self._show_history_detail(_sid)
 
         def _on_enter(e=None, f=card):
             f.configure(bg=T.HOVER)
@@ -2449,6 +2728,485 @@ class SalaryInsightApp:
         del_btn.bind("<Enter>", _on_del_enter)
         del_btn.bind("<Leave>", _on_del_leave)
 
+    def _show_history_detail(self, search_id: int):
+        """弹窗展示历史搜索——数据详情 + 图表 + 可继续对话的AI聊天（支持多开）"""
+        try:
+            from history import get_search
+            import json as _json
+            from models import JobListing, SalaryStats, SearchConfig
+            from analyzer import jobs_to_dataframe, clean_salary_data
+            from reporter import generate_all_charts
+
+            data = get_search(search_id)
+            if not data:
+                messagebox.showwarning("提示", "该历史记录已不存在")
+                return
+
+            # ── 重建数据（局部变量，作为popup属性存储） ──
+            jobs_data = _json.loads(data.get("jobs_json", "[]"))
+            jobs = [JobListing(**d) for d in jobs_data]
+            df = jobs_to_dataframe(jobs)
+            df = clean_salary_data(df)
+
+            raw_summary = _json.loads(data.get("summary_json", "{}"))
+            summary = {}
+            for key in ("overall",):
+                if key in raw_summary and isinstance(raw_summary[key], dict):
+                    summary[key] = SalaryStats(**raw_summary[key])
+                else:
+                    summary[key] = raw_summary.get(key)
+            for key in ("by_experience", "by_education", "by_scale",
+                        "by_title", "by_industry"):
+                items = raw_summary.get(key, [])
+                summary[key] = [
+                    SalaryStats(**item) if isinstance(item, dict) else item
+                    for item in items
+                ]
+            summary["supply_demand"] = raw_summary.get("supply_demand", [])
+            summary["summary_text"] = raw_summary.get("summary_text", "")
+            config_dict = raw_summary.get("config")
+            if isinstance(config_dict, dict):
+                summary["config"] = SearchConfig(**config_dict)
+            else:
+                summary["config"] = config_dict
+
+            charts = generate_all_charts(df)
+            chat_msgs = self._validate_chat_messages(
+                _json.loads(data.get("chat_messages_json", "[]")))
+
+            kw = (data.get("keywords") or "")[:30]
+            ts = (data.get("created_at") or "")[:16]
+
+            # ── 构建弹窗 ──
+            dlg = tk.Toplevel(self.root)
+            dlg.title(f"历史 — {kw} — {ts}")
+            dlg.geometry("880x700")
+            dlg.configure(bg=T.DARK)
+
+            # 将数据存为popup属性（每个弹窗独立）
+            dlg._df = df
+            dlg._summary = summary
+            dlg._charts = charts
+            dlg._chat_messages = list(chat_msgs)
+            dlg._search_id = search_id
+
+            # ── Notebook ──
+            notebook = ttk.Notebook(dlg)
+            notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 0))
+
+            # ═══ Tab 1: 数据详情 ═══
+            tab_data = ttk.Frame(notebook)
+            notebook.add(tab_data, text="  数据详情  ")
+            self._build_history_data_tab(tab_data, kw, ts, summary)
+
+            # ═══ Tab 2: 图表 ═══
+            tab_chart = ttk.Frame(notebook)
+            notebook.add(tab_chart, text="  图表  ")
+            self._build_history_chart_tab(tab_chart, charts)
+
+            # ═══ Tab 3: AI对话（可继续对话） ═══
+            tab_chat = ttk.Frame(notebook)
+            notebook.add(tab_chat, text="  AI对话  ")
+            self._build_popup_chat_tab(dlg, tab_chat)
+
+            # ═══ Tab 4: 岗位列表 ═══
+            tab_jobs = ttk.Frame(notebook)
+            notebook.add(tab_jobs, text="  岗位列表  ")
+            self._build_history_jobs_tab(tab_jobs, df)
+
+            # ── 底部 ──
+            bottom = tk.Frame(dlg, bg=T.DARK)
+            bottom.pack(fill=tk.X, padx=16, pady=12)
+
+            def _restore():
+                if messagebox.askyesno("恢复会话",
+                    "将用此历史记录替换当前所有数据，当前未保存的数据将丢失。\n确定恢复？"):
+                    self._load_history(search_id)
+
+            restore_btn = tk.Label(bottom, text="📥 恢复到主窗口",
+                                   font=("Microsoft YaHei", 10, "bold"),
+                                   bg=T.CYAN, fg="#ffffff",
+                                   padx=20, pady=8, cursor="hand2")
+            restore_btn.pack(side=tk.LEFT)
+            restore_btn.bind("<Button-1>", lambda e: _restore())
+            restore_btn.bind("<Enter>", lambda e, b=restore_btn: b.configure(bg="#00e5ff"))
+            restore_btn.bind("<Leave>", lambda e, b=restore_btn: b.configure(bg=T.CYAN))
+
+            close_btn = tk.Label(bottom, text="关闭", font=FONT, bg=T.CARD,
+                                 fg=T.GREY, padx=18, pady=8, cursor="hand2")
+            close_btn.pack(side=tk.RIGHT)
+            close_btn.bind("<Button-1>", lambda e: dlg.destroy())
+            close_btn.bind("<Enter>", lambda e, b=close_btn: b.configure(bg=T.HOVER))
+            close_btn.bind("<Leave>", lambda e, b=close_btn: b.configure(bg=T.CARD))
+
+            logger.info("已打开历史详情弹窗: id=%d kw=%s", search_id, kw)
+
+        except Exception as e:
+            logger.error("打开历史详情(%d)失败: %s", search_id, e)
+            messagebox.showerror("加载失败", str(e))
+
+    # ── 弹窗子页构建辅助 ──
+
+    def _build_history_data_tab(self, parent: tk.Frame, kw: str, ts: str, summary: dict):
+        """构建数据详情 Tab"""
+        data_canvas = tk.Canvas(parent, bg=T.CARD, highlightthickness=0)
+        data_scroll = tk.Scrollbar(parent, orient=tk.VERTICAL, command=data_canvas.yview)
+        data_frame = tk.Frame(data_canvas, bg=T.CARD)
+        data_frame.bind("<Configure>",
+            lambda e: data_canvas.configure(scrollregion=data_canvas.bbox("all")))
+        data_canvas.create_window((0, 0), window=data_frame, anchor=tk.NW, width=850)
+        data_canvas.configure(yscrollcommand=data_scroll.set)
+        data_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        data_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        overall = summary.get("overall")
+        if not overall or overall.count == 0:
+            tk.Label(data_frame, text="暂无数据", font=("Microsoft YaHei", 14),
+                     bg=T.CARD, fg=T.MUTED).pack(expand=True, pady=80)
+            return
+
+        title_frame = tk.Frame(data_frame, bg=T.CARD)
+        title_frame.pack(fill=tk.X, pady=(16, 12), padx=20)
+        tk.Label(title_frame, text=f"📊 {kw}",
+                 font=("Microsoft YaHei", 16, "bold"), bg=T.CARD, fg=T.WHITE).pack(side=tk.LEFT)
+        tk.Label(title_frame, text=f"  {ts}  ·  {overall.count}条",
+                 font=FONT_XS, bg=T.CARD, fg=T.MUTED).pack(side=tk.LEFT, padx=10)
+
+        ov_frame = tk.Frame(data_frame, bg=T.HOVER)
+        ov_frame.pack(fill=tk.X, padx=20, pady=(4, 12))
+        for label, value in [
+            ("均薪", f"{overall.mean}K"), ("中位", f"{overall.median}K"),
+            ("P25", f"{overall.p25}K"), ("P75", f"{overall.p75}K"),
+            ("P90", f"{overall.p90}K"), ("范围", f"{overall.min_val}K—{overall.max_val}K"),
+        ]:
+            cell = tk.Frame(ov_frame, bg=T.HOVER)
+            cell.pack(side=tk.LEFT, expand=True, padx=1, pady=1)
+            tk.Label(cell, text=label, font=FONT_XS, bg=T.HOVER, fg=T.MUTED).pack(pady=(6, 0))
+            tk.Label(cell, text=value, font=("Consolas", 18, "bold"),
+                     bg=T.HOVER, fg=T.CYAN).pack(pady=(0, 6))
+
+        for sec_title, items in [
+            ("按经验", summary.get("by_experience", [])),
+            ("按学历", summary.get("by_education", [])),
+            ("按规模", summary.get("by_scale", [])),
+        ]:
+            if not items:
+                continue
+            tk.Label(data_frame, text=f"▎{sec_title}",
+                     font=("Microsoft YaHei", 11, "bold"),
+                     bg=T.CARD, fg=T.GREY).pack(anchor=tk.W, padx=20, pady=(8, 4))
+            tbl = tk.Frame(data_frame, bg=T.CARD)
+            tbl.pack(fill=tk.X, padx=20, pady=(0, 12))
+            for ci, cn in enumerate(["维度", "数量", "均薪", "中位", "P25", "P75", "P90", "最小", "最大"]):
+                tk.Label(tbl, text=cn, font=FONT_XS, bg=T.CARD, fg=T.MUTED,
+                         width=10, anchor=tk.W).grid(row=0, column=ci, padx=2, pady=2)
+            for ri, s in enumerate(items[:12], 1):
+                for ci, v in enumerate([s.dimension_value[:12], str(s.count),
+                    f"{s.mean}K", f"{s.median}K", f"{s.p25}K", f"{s.p75}K",
+                    f"{s.p90}K", f"{s.min_val}K", f"{s.max_val}K"]):
+                    tk.Label(tbl, text=v, font=FONT_XS, bg=T.CARD,
+                             fg=T.WHITE if ci == 0 else T.GREY,
+                             width=10, anchor=tk.W).grid(row=ri, column=ci, padx=2, pady=2)
+
+    def _build_history_chart_tab(self, parent: tk.Frame, charts: dict):
+        """构建图表 Tab"""
+        if not charts:
+            tk.Label(parent, text="暂无图表数据", font=("Microsoft YaHei", 14),
+                     bg=T.CARD, fg=T.MUTED).pack(expand=True, pady=80)
+            return
+        chart_canvas = tk.Canvas(parent, bg=T.CARD, highlightthickness=0)
+        chart_scroll = tk.Scrollbar(parent, orient=tk.VERTICAL, command=chart_canvas.yview)
+        chart_frame = tk.Frame(chart_canvas, bg=T.CARD)
+        chart_frame.bind("<Configure>",
+            lambda e: chart_canvas.configure(scrollregion=chart_canvas.bbox("all")))
+        chart_canvas.create_window((0, 0), window=chart_frame, anchor=tk.NW, width=840)
+        chart_canvas.configure(yscrollcommand=chart_scroll.set)
+        chart_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        chart_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        name_map = {
+            "bar_experience": "按经验薪资柱状图", "bar_education": "按学历薪资柱状图",
+            "bar_company_scale": "按规模薪资柱状图", "bar_title": "按岗位薪资柱状图",
+            "bar_industry": "按行业薪资柱状图", "boxplot_experience": "按经验薪资箱线图",
+            "boxplot_education": "按学历薪资箱线图", "distribution": "薪资分布直方图",
+        }
+        try:
+            from PIL import Image, ImageTk
+            for chart_name, chart_path in charts.items():
+                if not chart_path or not os.path.exists(chart_path):
+                    continue
+                tk.Label(chart_frame, text=name_map.get(chart_name, chart_name),
+                         font=("Microsoft YaHei", 11, "bold"),
+                         bg=T.CARD, fg=T.GREY).pack(anchor=tk.W, padx=20, pady=(16, 4))
+                img = Image.open(chart_path)
+                r = img.width / img.height
+                dw = 780
+                img = img.resize((dw, min(int(dw / r), 500)), Image.LANCZOS)
+                photo = ImageTk.PhotoImage(img)
+                lbl = tk.Label(chart_frame, image=photo, bg=T.CARD)
+                lbl.image = photo
+                lbl.pack(padx=20, pady=(0, 8))
+        except ImportError:
+            tk.Label(chart_frame, text="需安装 Pillow 库显示图表",
+                     font=FONT, bg=T.CARD, fg=T.MUTED).pack(pady=40)
+
+    def _build_history_jobs_tab(self, parent: tk.Frame, df):
+        """构建岗位列表 Tab"""
+        if df.empty:
+            tk.Label(parent, text="暂无岗位数据", font=("Microsoft YaHei", 14),
+                     bg=T.CARD, fg=T.MUTED).pack(expand=True, pady=80)
+            return
+        tree_frame = tk.Frame(parent, bg=T.CARD)
+        tree_frame.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+        columns = ("title", "company", "location", "salary_avg", "experience", "education", "source")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=20)
+        for col, label in zip(columns, ["岗位", "公司", "地点", "均薪(K)", "经验", "学历", "来源"]):
+            tree.heading(col, text=label)
+        widths = [200, 120, 80, 60, 60, 60, 80]
+        for col, w in zip(columns, widths):
+            tree.column(col, width=w)
+        for _, row in df.head(200).sort_values("salary_avg", ascending=False).iterrows():
+            tree.insert("", tk.END, values=(
+                row.get("title", ""), row.get("company", ""), row.get("location", ""),
+                f'{row.get("salary_avg", 0):.1f}', row.get("experience", ""),
+                row.get("education", ""), row.get("source", ""),
+            ))
+        vsb = tk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        tk.Label(parent, text=f"共 {len(df)} 条（最多显示200条）",
+                 font=FONT_XS, bg=T.CARD, fg=T.MUTED).pack(side=tk.BOTTOM, pady=4)
+
+    def _build_popup_chat_tab(self, dlg: tk.Toplevel, parent: tk.Frame):
+        """在弹窗中构建可继续对话的AI聊天面板"""
+        # ── 聊天消息区 ──
+        cf = tk.Frame(parent, bg=T.CARD)
+        cf.pack(fill=tk.BOTH, expand=True)
+
+        cv = tk.Canvas(cf, bg=T.CARD, highlightthickness=0)
+        scrollbar = tk.Scrollbar(cf, orient=tk.VERTICAL, command=cv.yview, bg=T.CARD)
+        dlg._popup_chat_frame = tk.Frame(cv, bg=T.CARD)
+        dlg._popup_chat_frame.bind("<Configure>",
+            lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0, 0), window=dlg._popup_chat_frame, anchor=tk.NW, width=830)
+        cv.configure(yscrollcommand=scrollbar.set)
+        cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # 鼠标滚轮（防止滚出内容区域）
+        def _pw_on_mousewheel(ev):
+            y0, y1 = cv.yview()
+            delta = -1 * (ev.delta / 120)
+            if delta < 0 and y0 <= 0:
+                return
+            if delta > 0 and y1 >= 1:
+                return
+            cv.yview_scroll(int(delta), "units")
+        def _pw_bind(e):
+            cv.bind_all("<MouseWheel>", _pw_on_mousewheel)
+        def _pw_unbind(e):
+            cv.unbind_all("<MouseWheel>")
+        cv.bind("<Enter>", _pw_bind)
+        cv.bind("<Leave>", _pw_unbind)
+
+        # ── 重建历史对话气泡 ──
+        for msg in dlg._chat_messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if role == "tool":
+                continue
+            if role == "user":
+                self._add_bubble_to_frame(dlg._popup_chat_frame, "user", content or "")
+            elif role == "assistant" and content:
+                self._add_bubble_to_frame(dlg._popup_chat_frame, "AI", content)
+            elif role == "system" and content:
+                self._add_bubble_to_frame(dlg._popup_chat_frame, "系统", content)
+
+        # ── 输入区 ──
+        input_frame = tk.Frame(parent, bg=T.CARD)
+        input_frame.pack(fill=tk.X, side=tk.BOTTOM)
+
+        sep = tk.Frame(input_frame, bg=T.LINE, height=1)
+        sep.pack(fill=tk.X)
+
+        header_row = tk.Frame(input_frame, bg=T.CARD)
+        header_row.pack(fill=tk.X)
+        tk.Label(header_row, text="💬 继续对话", font=("Microsoft YaHei", 9),
+                 fg=T.CYAN, bg=T.CARD).pack(side=tk.LEFT, padx=10, pady=(6, 0))
+
+        input_row = tk.Frame(input_frame, bg=T.CARD, padx=10)
+        input_row.pack(fill=tk.X, pady=(4, 10))
+
+        entry_frame = tk.Frame(input_row, bg=T.LINE, padx=1, pady=1)
+        entry_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        chat_input = tk.Entry(entry_frame, font=("Microsoft YaHei", 10),
+                              bg="#fafafa", fg=T.WHITE, relief=tk.FLAT,
+                              insertbackground=T.CYAN, insertwidth=2)
+        chat_input.pack(fill=tk.X, ipady=6, padx=8, pady=4)
+        chat_input.bind("<Return>", lambda e: _send())
+        dlg._popup_input = chat_input
+
+        def _send():
+            text = chat_input.get().strip()
+            if not text:
+                return
+            chat_input.delete(0, tk.END)
+            chat_input.configure(state=tk.DISABLED)
+            send_btn.configure(fg=T.MUTED, bg=T.LINE, state=tk.DISABLED)
+
+            self._add_bubble_to_frame(dlg._popup_chat_frame, "user", text)
+            dlg._chat_messages.append({"role": "user", "content": text})
+
+            threading.Thread(target=_do_chat_popup, args=(text,), daemon=True).start()
+
+        send_btn = tk.Label(input_row, text="发送", font=("Microsoft YaHei", 10, "bold"),
+                            fg=T.WHITE, bg=T.CYAN, padx=18, pady=8, cursor="hand2")
+        send_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        send_btn.bind("<Button-1>", lambda e: _send())
+        send_btn.bind("<Enter>", lambda e: send_btn.configure(bg=T.CYAN_B))
+        send_btn.bind("<Leave>", lambda e: send_btn.configure(bg=T.CYAN))
+
+        dlg._popup_send_btn = send_btn
+
+        # ── 后台AI对话（弹窗独立版本） ──
+        def _do_chat_popup(user_text: str):
+            try:
+                dlg._chat_messages = self._validate_chat_messages(dlg._chat_messages)
+                result = ai_chat(dlg._summary, dlg._df, dlg._chat_messages,
+                                 tools=[SEARCH_TOOL])
+                tool_calls = result.get("tool_calls")
+                if tool_calls:
+                    tc = tool_calls[0]
+                    args = json.loads(tc["arguments"]) if isinstance(tc["arguments"], str) else tc["arguments"]
+                    normalized = _normalize_search_args(args)
+                    self._add_bubble_to_frame(dlg._popup_chat_frame, "AI",
+                        f"收到，正在搜索「{normalized['keywords']}」— {normalized['region']} ...")
+                    dlg._chat_messages.append({
+                        "role": "assistant", "content": None,
+                        "tool_calls": [{
+                            "id": tc["id"], "type": "function",
+                            "function": {"name": tc["name"],
+                                "arguments": json.dumps(normalized, ensure_ascii=False)},
+                        }]
+                    })
+                    _do_chat_search_popup(tc, normalized)
+                    return
+
+                reply = result.get("message", "")
+                dlg._chat_messages.append({"role": "assistant", "content": reply})
+                dlg.after(0, lambda: _on_chat_done_popup(reply))
+            except Exception as e:
+                dlg.after(0, lambda msg=str(e): _on_chat_done_popup(f"对话失败: {msg}"))
+
+        def _do_chat_search_popup(tool_call: dict, args: dict):
+            """弹窗内执行搜索并继续AI对话"""
+            try:
+                from scraper import scrape_jobs, get_available_platforms
+                from analyzer import jobs_to_dataframe, clean_salary_data, trend_comparison
+                from models import SearchConfig
+                kw = args["keywords"]; region = args["region"]
+                exp = args["experience"]; edu = args["education"]
+                exp_tuple = () if exp in ("经验不限", "") else (exp,)
+                edu_tuple = () if edu in ("学历不限", "") else (edu,)
+
+                industry = getattr(self, 'industry_var', None)
+                industry_str = industry.get() if industry else ""
+                if industry_str in ("不限", ""):
+                    industry_str = ""
+
+                platforms = []
+                if self.search_mode in ("boss", "combined"):
+                    platforms.append("boss")
+                if self.search_mode in ("zhaopin", "combined"):
+                    platforms.append("zhaopin")
+                if not platforms:
+                    platforms = ["boss", "zhaopin"]
+                platforms = get_available_platforms(region, platforms)
+
+                config = SearchConfig(keywords=kw, industry=industry_str, region=region,
+                    experience_levels=exp_tuple, education_levels=edu_tuple,
+                    max_pages=2, platforms=tuple(platforms))
+                jobs = scrape_jobs(config)
+                df2 = jobs_to_dataframe(jobs)
+                df2 = clean_salary_data(df2)
+                sum2 = trend_comparison(df2, config)
+
+                dlg._df = df2; dlg._summary = sum2
+                overall = sum2.get("overall", None)
+                if overall and overall.count > 0:
+                    rt = f"搜索「{kw}」— {region}：共 {overall.count} 条，均薪 {overall.mean}K"
+                else:
+                    rt = f"搜索「{kw}」— {region}：0 条结果"
+                dlg.after(0, lambda: self._add_bubble_to_frame(dlg._popup_chat_frame, "系统", rt))
+                dlg._chat_messages.append({"role": "tool", "tool_call_id": tool_call["id"], "content": rt})
+
+                dlg._chat_messages = self._validate_chat_messages(dlg._chat_messages)
+                result2 = ai_chat(dlg._summary, dlg._df, dlg._chat_messages,
+                                  tools=[SEARCH_TOOL])
+                reply2 = result2.get("message", "") if isinstance(result2, dict) else str(result2)
+                dlg._chat_messages.append({"role": "assistant", "content": reply2})
+                dlg.after(0, lambda r=reply2: _on_chat_done_popup(r))
+            except Exception as e:
+                dlg.after(0, lambda msg=str(e): _on_chat_done_popup(f"搜索失败: {msg}"))
+
+        def _on_chat_done_popup(reply: str):
+            self._add_bubble_to_frame(dlg._popup_chat_frame, "AI", reply)
+            chat_input.configure(state=tk.NORMAL)
+            send_btn.configure(fg=T.WHITE, bg=T.CYAN)
+
+        # 滚动到底部
+        parent.after(100, lambda: cv.yview_moveto(1.0))
+
+    def _add_bubble_to_frame(self, parent_frame: tk.Frame, role: str, text: str):
+        """向指定Frame添加聊天气泡（弹窗复用）"""
+        if not text:
+            return
+        bubble = tk.Frame(parent_frame, bg=T.CARD, padx=6, pady=3)
+        bubble.pack(fill=tk.X, padx=8, pady=2)
+
+        if role == "user":
+            tag_color, label_text = T.CYAN, "▎ 你"
+        elif role == "系统":
+            tag_color, label_text = T.GREEN, "▎ 系统"
+        else:
+            tag_color, label_text = T.AMBER, "▎ AI"
+
+        header_frame = tk.Frame(bubble, bg=T.CARD)
+        header_frame.pack(fill=tk.X)
+        tk.Label(header_frame, text=label_text, font=("Microsoft YaHei", 10, "bold"),
+                 fg=tag_color, bg=T.CARD, anchor=tk.W).pack(side=tk.LEFT)
+        if role == "AI":
+            copy_btn = tk.Label(header_frame, text="📋", font=("Microsoft YaHei", 8),
+                               fg=T.MUTED, bg=T.CARD, cursor="hand2", padx=6)
+            copy_btn.pack(side=tk.RIGHT)
+            copy_btn.bind("<Button-1>", lambda e, t=text: self._copy_to_clipboard(t))
+            copy_btn.bind("<Enter>", lambda e, b=copy_btn: b.configure(fg=T.CYAN))
+            copy_btn.bind("<Leave>", lambda e, b=copy_btn: b.configure(fg=T.MUTED))
+
+        segments = self._split_md_segments(text)
+        for seg_type, seg_content in segments:
+            if seg_type == "table":
+                self._render_table_treeview(bubble, seg_content)
+            else:
+                if not seg_content.strip():
+                    continue
+                lc = seg_content.count("\n") + 1
+                ml = max((len(l) for l in seg_content.split("\n")), default=20)
+                # 高度=实际行数，不设上限，消息完全展开不滚动
+                tw = tk.Text(bubble, bg=T.CARD, fg=T.GREY,
+                             font=("Microsoft YaHei", 10),
+                             wrap=tk.WORD, relief=tk.FLAT,
+                             borderwidth=0, highlightthickness=0,
+                             width=min(max(ml // 2 + 2, 20), 80),
+                             height=lc,
+                             padx=12, pady=6)
+                tw.pack(fill=tk.X, expand=True)
+                # 禁止Text内部滚动，滚轮事件转发给父Canvas
+                tw.bind("<MouseWheel>", lambda e: self._scroll_chat_canvas(e))
+                self._render_markdown_text(tw, seg_content, base_fg=T.GREY)
+                tw.configure(state=tk.DISABLED)
+
     def _load_history(self, search_id: int):
         """从数据库加载历史搜索数据并刷新全部视图
 
@@ -2536,13 +3294,33 @@ class SalaryInsightApp:
             self.summary = summary
             self.charts = generate_all_charts(df)
 
-            # ── 恢复AI对话记录 ──
+            # 记录上一个会话ID（用于"返回之前对话"）
+            prev_id = self.current_session_id
+
+            # ── 恢复AI对话记录（重建全部气泡）──
             try:
                 saved_messages = _json.loads(data.get("chat_messages_json", "[]"))
-                self.chat_messages = saved_messages
-                self._update_chat_welcome()
+                self.chat_messages = self._validate_chat_messages(saved_messages)
+                self._rebuild_chat_panel()
             except Exception:
                 self.chat_messages = []
+                self._update_chat_welcome()
+
+            # ── "返回之前对话" 横幅 ──
+            if prev_id and prev_id != search_id:
+                banner = tk.Frame(self.chat_msg_frame, bg="#e8f4fd", cursor="hand2")
+                banner.pack(fill=tk.X, padx=8, pady=(6, 2), before=self.chat_msg_frame.winfo_children()[0])
+                tk.Label(banner, text="◀ 返回之前的对话",
+                         font=("Microsoft YaHei", 9, "bold"),
+                         fg=T.CYAN, bg="#e8f4fd", padx=12, pady=6).pack(side=tk.LEFT)
+                tk.Label(banner, text=f"已恢复历史会话",
+                         font=("Microsoft YaHei", 8),
+                         fg=T.MUTED, bg="#e8f4fd", padx=6, pady=6).pack(side=tk.RIGHT)
+                def _go_back(e=None, _pid=prev_id):
+                    self._load_history(_pid)
+                banner.bind("<Button-1>", _go_back)
+                for child in banner.winfo_children():
+                    child.bind("<Button-1>", _go_back)
 
             # 标记当前加载的历史ID
             self.current_session_id = search_id
@@ -2553,7 +3331,7 @@ class SalaryInsightApp:
             self._update_table()
 
             # 切换到数据详情 Tab
-            self.result_notebook.select(0)
+            self.result_notebook.select(self.table_container)
 
             logger.info("已加载历史搜索: id=%d kw=%s count=%d (已自动保存当前会话)",
                         search_id,

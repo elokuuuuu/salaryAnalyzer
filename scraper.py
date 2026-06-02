@@ -46,15 +46,21 @@ def _get_edge_driver(headless: bool = True, for_login: bool = False):
     options.add_argument(f"--user-data-dir={user_data}")
     options.add_argument("--profile-directory=Default")
 
+    # 固定调试端口（与BOSS的9527区分，避免冲突）
+    options.add_argument("--remote-debugging-port=9528")
+
     if headless:
         options.add_argument("--headless")
         options.add_argument("--window-size=1920,1080")
-        options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
     else:
         options.add_argument("--start-maximized")
 
     options.add_argument("--disable-gpu")
+    options.add_argument("--log-level=3")          # 只显示严重错误
+    options.add_argument("--disable-logging")       # 禁用Chrome日志
+    options.add_argument("--silent-debugger-extension-api")
+    options.add_experimental_option("excludeSwitches", ["enable-logging"])
     prefs = {
         "profile.default_content_setting_values.notifications": 2,
         "credentials_enable_service": False,
@@ -86,7 +92,13 @@ def _get_edge_driver(headless: bool = True, for_login: bool = False):
         driver = webdriver.Edge(service=service, options=options)
         driver.execute_cdp_cmd(
             "Page.addScriptToEvaluateOnNewDocument",
-            {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"}
+            {"source": """
+                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                Object.defineProperty(navigator, 'deviceMemory', {value: 8});
+                Object.defineProperty(navigator, 'hardwareConcurrency', {value: 8});
+                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh']});
+            """}
         )
         return driver
     except Exception as e:
@@ -99,10 +111,44 @@ def _get_edge_driver(headless: bool = True, for_login: bool = False):
 _zhaopin_spider: "SeleniumZhaopinScraper | None" = None
 
 
-def start_login(site: str = "zhaopin") -> bool:
+def start_login(site: str = "zhaopin") -> str:
+    """打开浏览器获取智联登录状态。
+
+    返回值:
+      'already_logged_in' — 浏览器已有有效会话，已自动保存Cookie
+      'need_login'        — 需要用户在浏览器中手动登录
+      'error'             — 浏览器启动失败
+    """
     global _zhaopin_spider
     _zhaopin_spider = SeleniumZhaopinScraper()
-    return _zhaopin_spider._open_login()
+    if not _zhaopin_spider._ensure_browser(headless=False):
+        return "error"
+    _zhaopin_spider.driver.get("https://www.zhaopin.com/")
+    time.sleep(3)
+    # 注入已有cookie试试
+    if _zhaopin_spider.load_cookies():
+        for name, value in _zhaopin_spider.cookies.items():
+            try:
+                _zhaopin_spider.driver.add_cookie(
+                    {"name": name, "value": value, "domain": ".zhaopin.com"})
+            except Exception:
+                pass
+        _zhaopin_spider.driver.get("https://www.zhaopin.com/sou/jl530/p1")
+        time.sleep(2)
+    cur = _zhaopin_spider.driver.current_url
+    if "passport" not in cur and "login" not in cur.lower():
+        # 已登录 — 自动同步Cookie，无需弹窗
+        logger.info("智联浏览器：检测到已有登录会话，自动同步Cookie")
+        _zhaopin_spider._sync_cookies()
+        if len(_zhaopin_spider.cookies) >= 3:
+            _zhaopin_spider.save_cookies()
+            _zhaopin_spider.close()
+            _zhaopin_spider = None
+            return "already_logged_in"
+    # 需要登录
+    _zhaopin_spider.driver.get("https://passport.zhaopin.com/login")
+    logger.info("智联浏览器：需要手动登录")
+    return "need_login"
 
 
 def finish_login() -> bool:
@@ -115,6 +161,7 @@ def finish_login() -> bool:
         if ok:
             _zhaopin_spider.save_cookies()
         _zhaopin_spider.close()
+        _zhaopin_spider = None
         return ok
     except Exception:
         return False
@@ -131,6 +178,15 @@ def zhaopin_has_cookies() -> bool:
     return os.path.exists(
         os.path.join(os.path.dirname(os.path.abspath(__file__)),
                      "data", "cookies_zhaopin.json"))
+
+
+def zhaopin_verify_cookies() -> bool:
+    """静默验证已保存的智联Cookie是否有效（不弹浏览器）"""
+    try:
+        sp = SeleniumZhaopinScraper()
+        return sp.load_cookies()
+    except Exception:
+        return False
 
 
 # ============ 智联招聘 Selenium 抓取器 ============
@@ -313,6 +369,64 @@ class SeleniumZhaopinScraper:
             return True
         return self.login()
 
+    def _handle_verify(self, url: str) -> bool:
+        """智联触发反爬验证/登录过期时，弹窗让用户人工处理
+
+        不关闭浏览器——如果已有浏览器窗口则复用，只弹tkinter提示。
+        """
+        import tkinter.messagebox as mb
+        logger.info("[智联验证] 准备弹窗提示用户...")
+        # 确保浏览器存在且可见（已有则复用）
+        if not self._ensure_browser(headless=False):
+            return False
+
+        try:
+            self.driver.get(url)
+            time.sleep(4)
+            cur_url = self.driver.current_url
+
+            if "passport" in cur_url or "login" in cur_url.lower():
+                logger.warning("[智联验证] 跳转到登录页，Cookie已过期")
+                mb.showinfo("智联招聘 — 需要重新登录",
+                    "Cookie 已过期，请在浏览器中重新登录智联招聘。\n\n"
+                    "登录完成后点击「确定」继续。")
+                self.driver.get(url)
+                time.sleep(3)
+                self._sync_cookies()
+                if len(self.cookies) >= 3:
+                    self.save_cookies()
+                    return True
+                mb.showwarning("智联招聘", "未检测到登录状态，请重试。")
+                return False
+
+            # 人机验证场景
+            logger.info("[智联验证] 等待用户完成人机验证...")
+            mb.showinfo("智联招聘 — 人机验证",
+                "请在浏览器中完成人机验证（滑动验证码等）。\n\n"
+                "验证通过后点击「确定」继续。")
+            for _ in range(12):
+                time.sleep(5)
+                try:
+                    cur = self.driver.current_url
+                except Exception:
+                    continue
+                if "passport" not in cur and "login" not in cur.lower():
+                    try:
+                        html = self.driver.page_source
+                        if "Security Verification" not in html and "captcha" not in html.lower():
+                            logger.info("[智联验证] 验证已通过，同步Cookie")
+                            self._sync_cookies()
+                            self.save_cookies()
+                            return True
+                    except Exception:
+                        pass
+            logger.warning("[智联验证] 等待超时")
+            mb.showwarning("智联招聘", "验证等待超时，请重试。")
+            return False
+        except Exception as e:
+            logger.warning("[智联验证] 异常: %s", e)
+            return False
+
     def close(self):
         if self.driver:
             try:
@@ -438,14 +552,22 @@ class SeleniumZhaopinScraper:
 
                 # 检查是否被反爬拦截
                 cur_url = self.driver.current_url
-                if "passport" in cur_url or "login" in cur_url.lower():
-                    logger.warning("Cookie失效，重定向到登录页: %s", cur_url[:100])
-                    self.cookies = {}
-                    break
                 html = self.driver.page_source
-                if "Security Verification" in html or ("captcha" in html.lower() and len(html) < 5000):
-                    logger.warning("触发智联反爬验证码")
-                    break
+                is_login_expired = "passport" in cur_url or "login" in cur_url.lower()
+                is_captcha = "Security Verification" in html or ("captcha" in html.lower() and len(html) < 5000)
+                if is_login_expired or is_captcha:
+                    reason = "登录过期" if is_login_expired else "反爬验证码"
+                    logger.warning("智联触发%s，弹窗处理...", reason)
+                    if self._handle_verify(url):
+                        logger.info("[智联验证] 已处理，继续抓取")
+                        # 不关闭浏览器，刷新当前页继续
+                        self.driver.get(url)
+                        time.sleep(3)
+                        self._scroll_page()
+                        html = self.driver.page_source
+                    else:
+                        self.cookies = {}
+                        break
 
                 page_jobs = self._parse_html(html, config)
                 if page_jobs:
