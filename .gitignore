@@ -18,20 +18,25 @@ claude.md
 .env
 *.env.local
 
- # Cookie 和密钥
-data/cookies_*.pkl
-data/cookies_*.json
-data/deepseek_config.txt
-data/edge_profile/
+# Cookie 和密钥 / 数据文件 / 报告
+data/
 
-  # 生成的报告（体积大，可选）
-data/薪资分析报告_*.docx
-data/薪资分析报告_*.pdf
-data/*.png
-
-  # Python
+# Python
 __pycache__/
 *.pyc
 
-  # 大二进制文件
+# 大二进制文件
 msedgedriver.exe
+
+# Node
+node_modules/
+
+# 工具配置
+.agents/
+.codex/
+
+# 项目副本
+salaryAnalyzer-main/
+
+# 生成的报告文件
+*.docx

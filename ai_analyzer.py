@@ -158,6 +158,36 @@ def build_prompt(summary: dict, df) -> str:
 
 请直接输出，不用复述数据表格。每个结论都要带数字依据。总字数600-800字。""")
 
+    # ── 样本量信度警告（P4改进）──
+    if overall.count < 20:
+        if overall.count < 10:
+            conf_msg = (
+                f"[重要提示] 当前样本量仅{overall.count}条，统计结论信度极低。"
+                "强烈建议扩大搜索范围（放宽经验/学历限制或增加搜索页数）后重新分析。"
+                "请在报告开头用加粗文字标注此限制。"
+            )
+        else:
+            conf_msg = (
+                f"[注意] 当前样本量仅{overall.count}条，统计结论信度有限，"
+                "分位数值可能存在偏差。建议在报告中提及样本量限制。"
+            )
+        lines.append("\n" + conf_msg)
+
+    # ── 高端岗位参考（P3改进：展示被剔除的高端值）──
+    if hasattr(df, 'attrs') and 'removed_outliers' in df.attrs:
+        removed = df.attrs['removed_outliers']
+        if not removed.empty:
+            lines.append("\n## 高端岗位参考（被分组清洗排除，可能代表市场顶尖水平）")
+            for _, row in removed.iterrows():
+                lines.append(
+                    f"- {row['title']} @ {row['company']}: "
+                    f"{row['salary_avg']}K | {row['experience']} | {row['education']} | {row['company_scale']}"
+                )
+            lines.append(
+                "以上岗位因薪资远超同级水平被单独列出，不属于常规统计范围。"
+                "如招聘目标包含此类高端人才，请以这些数据为参考单独定价。"
+            )
+
     return "\n".join(lines)
 
 
@@ -310,6 +340,18 @@ _EDU_ALIAS_MAP = {
 def _normalize_search_args(args: dict) -> dict:
     """校验并归一化 AI 传入的搜索参数，返回修正后的 args + 日志信息"""
     import copy
+
+    # ── 填充所有缺失字段的默认值（防止参数污染，P0改进）──
+    _ARG_DEFAULTS = {
+        "keywords": "Python开发",
+        "region": "全国",
+        "experience": "经验不限",
+        "education": "学历不限",
+    }
+    for key, default_val in _ARG_DEFAULTS.items():
+        if key not in args or not args[key] or not str(args[key]).strip():
+            args[key] = default_val
+
     normalized = copy.deepcopy(args)
     warnings = []
 
@@ -449,6 +491,14 @@ def build_chat_context(summary: dict, df) -> str:
         lines.append(f"招聘量TOP10: " + " | ".join(
             f"{i['title']}({i['count']})" for i in sd))
 
+    lines.append("")
+    lines.append("参数隔离规则（极其重要，违反将导致数据错误）：")
+    lines.append("- 每次调用 search_jobs 时，参数必须完全基于用户本轮输入生成。")
+    lines.append("- 用户说「换到深圳」只改 region，keywords 必须保持和上一轮相同。")
+    lines.append("- 用户说「对比广州和深圳的C++」需要两次search_jobs调用，除了region不同外其他参数完全一致。")
+    lines.append("- industry/experience/education 如果用户本轮没明确提到，一律用默认值"
+                 "（industry=不限、experience=经验不限、education=学历不限），禁止从上一轮继承任何值。")
+    lines.append("- 每次调用前自检：这个参数值是我从用户本轮输入推断的，还是我记住了上一轮的值？如果是后者，丢弃并用默认值。")
     lines.append("")
     lines.append("要求：1.引用具体数字 2.给出可操作建议 3.回复控制在200字以内")
 

@@ -535,19 +535,23 @@ class SeleniumZhaopinScraper:
                 url = f"{self.BASE_URL}/jl{city_code}/p{page}?{qs}"
                 logger.info("Selenium访问: %s", url)
                 self.driver.get(url)
-                # 等待客户端渲染：职位列表 或 空结果页
+                # 等待首屏渲染（P5改进：8s超时+500ms轮询，5张卡片即可开始解析）
                 try:
                     from selenium.webdriver.common.by import By
-                    from selenium.webdriver.support.ui import WebDriverWait
-                    from selenium.webdriver.support import expected_conditions as EC
-                    WebDriverWait(self.driver, 10).until(
-                        lambda d: (d.find_elements(By.CSS_SELECTOR, ".a-job-item") or
-                                   d.find_elements(By.CSS_SELECTOR, ".page-empty") or
-                                   d.find_elements(By.CSS_SELECTOR, ".joblist-box__item"))
-                    )
+                    start_wait = time.time()
+                    timeout = 8.0
+                    while time.time() - start_wait < timeout:
+                        cards = (self.driver.find_elements(By.CSS_SELECTOR, ".a-job-item") or
+                                 self.driver.find_elements(By.CSS_SELECTOR, ".joblist-box__item"))
+                        empty = self.driver.find_elements(By.CSS_SELECTOR, ".page-empty")
+                        if empty:
+                            break  # 空结果页，立即返回
+                        if len(cards) >= 5:
+                            break  # 首屏5张卡片就够
+                        time.sleep(0.5)
                 except Exception:
                     pass
-                time.sleep(random.uniform(1, 2))
+                time.sleep(random.uniform(0.5, 1.0))
                 self._scroll_page()
 
                 # 检查是否被反爬拦截
@@ -574,7 +578,34 @@ class SeleniumZhaopinScraper:
                     jobs.extend(page_jobs)
                     logger.info("智联第%d页抓取到%d条", page, len(page_jobs))
                 else:
-                    logger.info("智联第%d页无数据, URL=%s, HTML=%d字", page, cur_url[:100], len(html))
+                    # ── 空结果重试机制（P2改进：最多重试2次，间隔5秒）──
+                    MAX_RETRIES = 2
+                    RETRY_DELAY = 5
+                    retry_success = False
+                    for attempt in range(1, MAX_RETRIES + 1):
+                        logger.info("智联第%d页空结果，%ds后重试 (%d/%d)",
+                                    page, RETRY_DELAY, attempt, MAX_RETRIES)
+                        time.sleep(RETRY_DELAY)
+                        self.driver.get(url)
+                        time.sleep(3)
+                        self._scroll_page()
+                        retry_html = self.driver.page_source
+                        retry_jobs = self._parse_html(retry_html, config)
+                        if retry_jobs:
+                            jobs.extend(retry_jobs)
+                            logger.info("智联第%d页重试%d成功: %d条", page, attempt, len(retry_jobs))
+                            retry_success = True
+                            break
+                        else:
+                            # 检查是否反爬
+                            retry_cur = self.driver.current_url
+                            if "passport" in retry_cur or "login" in retry_cur.lower():
+                                logger.warning("智联重试中检测到登录过期，终止重试")
+                                break
+
+                    if not retry_success:
+                        logger.info("智联第%d页无数据(含%d次重试), URL=%s, HTML=%d字",
+                                    page, MAX_RETRIES, cur_url[:100], len(html))
                     # 调试：保存HTML到文件以便分析页面结构
                     if page == 1:
                         dump_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),

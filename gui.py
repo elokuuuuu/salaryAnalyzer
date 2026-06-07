@@ -1182,6 +1182,8 @@ class SalaryInsightApp:
 
             reply = result.get("message", "")
             self.chat_messages.append({"role": "assistant", "content": reply})
+            # ── 持久化：AI回复后立即保存，避免最后一条消息丢失 ──
+            self._save_chat_history()
             self.root.after(0, lambda: self._on_chat_done(reply))
         except Exception as e:
             err_msg = str(e)
@@ -1227,8 +1229,61 @@ class SalaryInsightApp:
                          args=(all_tc,),
                          daemon=True).start()
 
+    # ── 智联反爬间隔控制（P2改进：两次请求最小间隔8秒）──
+    _ZHAOPIN_LAST_REQUEST = 0.0
+    _ZHAOPIN_MIN_INTERVAL = 8.0
+
+    def _scrape_parallel(self, config, platforms: list) -> list:
+        """并行抓取BOSS直聘+智联招聘（P5改进：缩短响应时间）"""
+        import concurrent.futures
+        all_jobs = []
+
+        def _scrape_boss():
+            try:
+                from boss_scraper import BossSpider
+                boss = BossSpider()
+                return boss.search(config)
+            except Exception as e:
+                logger.warning("BOSS直聘抓取失败: %s", e)
+                return []
+
+        def _scrape_zhaopin():
+            try:
+                from scraper import SeleniumZhaopinScraper
+                zp = SeleniumZhaopinScraper()
+                return zp.search(config)
+            except Exception as e:
+                logger.warning("智联Selenium抓取失败: %s", e)
+                return []
+
+        tasks = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            if "boss" in platforms:
+                tasks["boss"] = executor.submit(_scrape_boss)
+            if "zhaopin" in platforms:
+                tasks["zhaopin"] = executor.submit(_scrape_zhaopin)
+
+            for source, future in tasks.items():
+                try:
+                    result = future.result(timeout=45)
+                    all_jobs.extend(result)
+                    logger.info("%s并行抓取完成: %d条", source, len(result))
+                except Exception as e:
+                    logger.warning("%s并行抓取异常: %s", source, e)
+
+        # 薪资二次筛选
+        if config.salary_min > 0 or config.salary_max > 0:
+            from scraper import _salary_in_range
+            before = len(all_jobs)
+            all_jobs = [j for j in all_jobs
+                        if _salary_in_range(j, config.salary_min, config.salary_max)]
+            logger.info("薪资筛选: %d → %d 条", before, len(all_jobs))
+
+        return all_jobs
+
     def _execute_one_search(self, tool_call: dict) -> tuple:
         """执行单次搜索，返回 (tool_call, result_text, jobs, df, summary)"""
+        import time as _time
         args = _normalize_search_args(
             json.loads(tool_call["arguments"]) if isinstance(tool_call["arguments"], str)
             else tool_call["arguments"])
@@ -1236,6 +1291,17 @@ class SalaryInsightApp:
         region = args["region"]
         exp = args["experience"]
         edu = args["education"]
+
+        # 智联反爬保护：检查距上次请求的间隔
+        platforms_raw = getattr(self, 'search_mode', 'combined')
+        if self.search_mode in ("zhaopin", "combined"):
+            elapsed = _time.time() - self._ZHAOPIN_LAST_REQUEST
+            if 0 < elapsed < self._ZHAOPIN_MIN_INTERVAL:
+                wait = self._ZHAOPIN_MIN_INTERVAL - elapsed
+                logger.info("智联反爬保护: 距上次请求%.1fs，等待%.1fs", elapsed, wait)
+                self.root.after(0, lambda w=wait: self.status_var.set(
+                    f"反爬保护: 等待 {w:.0f}s ..."))
+                _time.sleep(wait)
 
         from scraper import scrape_jobs, get_available_platforms
         from analyzer import jobs_to_dataframe, clean_salary_data, trend_comparison
@@ -1267,9 +1333,10 @@ class SalaryInsightApp:
 
         self.root.after(0, lambda: self.status_var.set(f"CHAT SEARCH: {kw} @ {region}..."))
 
-        jobs = scrape_jobs(config)
+        # ── 并行抓取 BOSS + 智联（P5改进：缩短P50/P95响应时间）──
+        jobs = self._scrape_parallel(config, platforms)
         df = jobs_to_dataframe(jobs)
-        df = clean_salary_data(df)
+        df = clean_salary_data(df, stratified=True)
         summary = trend_comparison(df, config)
         charts = generate_all_charts(df)
 
@@ -1307,10 +1374,21 @@ class SalaryInsightApp:
                 f"均薪 {overall.mean}K，中位 {overall.median}K，"
                 f"P25={overall.p25}K，P75={overall.p75}K。"
             )
+            # ── 数据源完整性标识（P2改进）──
+            if "zhaopin" in platforms and zp_count == 0 and boss_count > 0:
+                result_text += (
+                    "\n\n[数据源提示] 本次搜索仅包含BOSS直聘数据，"
+                    "智联招聘因反爬保护暂未返回结果。"
+                    "建议间隔10秒后重试，或切换为单平台模式以获取更准确的多源对比。"
+                )
         else:
             hints = ["→ 编码映射正确，但无匹配结果",
                      "→ 可尝试：缩短关键词、放宽筛选条件、更换城市"]
             result_text = f"{mapping_text}\n\n搜索结果：0 条。\n" + "\n".join(hints)
+
+        # 更新智联请求时间戳（P2改进）
+        if "zhaopin" in platforms:
+            self._ZHAOPIN_LAST_REQUEST = _time.time()
 
         return tool_call, result_text, jobs, df, summary
 
@@ -1358,6 +1436,8 @@ class SalaryInsightApp:
                 if not new_tc:
                     reply = result.get("message", "") if isinstance(result, dict) else str(result)
                     self.chat_messages.append({"role": "assistant", "content": reply})
+                    # ── 持久化：AI最终回复后立即保存 ──
+                    self._save_chat_history()
                     self.root.after(0, lambda r=reply: self._on_chat_done(r))
                     return
 
@@ -1367,6 +1447,10 @@ class SalaryInsightApp:
                     a = _normalize_search_args(
                         json.loads(tc["arguments"]) if isinstance(tc["arguments"], str)
                         else tc["arguments"])
+                    # ── 参数差异日志（P1改进：便于排查参数污染）──
+                    logger.info("TOOL CALL round=%d: keywords=%s region=%s exp=%s edu=%s",
+                                _ + 2, a.get("keywords"), a.get("region"),
+                                a.get("experience"), a.get("education"))
                     tc_list.append({
                         "id": tc["id"], "type": "function",
                         "function": {
@@ -1391,6 +1475,8 @@ class SalaryInsightApp:
 
             reply = "分析已完成多轮，为避免循环，请提出更具体的问题。"
             self.chat_messages.append({"role": "assistant", "content": reply})
+            # ── 持久化：循环耗尽兜底回复也保存 ──
+            self._save_chat_history()
             self.root.after(0, lambda: self._on_chat_done(reply))
 
         except Exception as e:
@@ -1410,6 +1496,18 @@ class SalaryInsightApp:
                                  lambda e: self._chat_send_btn.configure(bg=T.CYAN_B))
         self._chat_send_btn.bind("<Leave>",
                                  lambda e: self._chat_send_btn.configure(bg=T.CYAN))
+
+    def _save_chat_history(self):
+        """持久化当前聊天记录到数据库，避免最后一条AI回复丢失"""
+        try:
+            from history import save_search
+            from models import SearchConfig
+            cfg = self.summary.get("config", SearchConfig(keywords="", region="全国")) \
+                if self.summary else SearchConfig(keywords="", region="全国")
+            save_search(cfg, [], self.summary or {}, source='chat',
+                        chat_messages=list(self.chat_messages))
+        except Exception:
+            pass  # 保存失败不影响对话流程
 
     def _clear_chat_panel(self):
         """清空对话面板"""

@@ -38,17 +38,68 @@ def jobs_to_dataframe(jobs: list[JobListing]) -> pd.DataFrame:
     return df
 
 
-def clean_salary_data(df: pd.DataFrame) -> pd.DataFrame:
-    """清洗薪资数据，去除异常值（3-sigma）"""
+def clean_salary_data(df: pd.DataFrame, stratified: bool = True) -> pd.DataFrame:
+    """清洗薪资数据。stratified=True时按经验×学历分组清洗，避免高端岗位误判（P3改进）。
+
+    组内使用2.5-sigma + 2.0×IQR双方法交叉验证：
+    两种方法都判定为异常的才剔除，减少误判。
+    每组样本>=5才做清洗，小组直接保留。
+    """
     if df.empty:
         return df
-    mean = df["salary_avg"].mean()
-    std = df["salary_avg"].std()
-    if std > 0:
-        lower = mean - 3 * std
-        upper = mean + 3 * std
-        df = df[(df["salary_avg"] >= lower) & (df["salary_avg"] <= upper)]
-    return df
+
+    if not stratified or 'experience' not in df.columns or 'education' not in df.columns:
+        # 回退为全局3-sigma
+        mean = df["salary_avg"].mean()
+        std = df["salary_avg"].std()
+        if std > 0:
+            df = df[(df["salary_avg"] >= mean - 3 * std) & (df["salary_avg"] <= mean + 3 * std)]
+        return df
+
+    # ── 分组清洗 ──
+    groups = df.groupby(["experience", "education"], dropna=False)
+    cleaned_parts = []
+    removed_parts = []
+
+    for (exp, edu), group in groups:
+        if len(group) < 5:
+            cleaned_parts.append(group)
+            continue
+
+        mean = group["salary_avg"].mean()
+        std = group["salary_avg"].std()
+        if std <= 0:
+            cleaned_parts.append(group)
+            continue
+
+        # 2.5-sigma 边界（组内更敏感，因为已按经验×学历分层）
+        sigma_lower = mean - 2.5 * std
+        sigma_upper = mean + 2.5 * std
+
+        # 2.0×IQR 边界
+        q1 = group["salary_avg"].quantile(0.25)
+        q3 = group["salary_avg"].quantile(0.75)
+        iqr = q3 - q1
+        iqr_lower = q1 - 2.0 * iqr
+        iqr_upper = q3 + 2.0 * iqr
+
+        # 双方法交叉验证：两种方法都判定异常才剔除
+        is_sigma_outlier = (group["salary_avg"] < sigma_lower) | (group["salary_avg"] > sigma_upper)
+        is_iqr_outlier = (group["salary_avg"] < iqr_lower) | (group["salary_avg"] > iqr_upper)
+        is_outlier = is_sigma_outlier & is_iqr_outlier
+
+        cleaned_parts.append(group[~is_outlier])
+        removed = group[is_outlier]
+        if len(removed) > 0:
+            removed_parts.append(removed)
+
+    result = pd.concat(cleaned_parts, ignore_index=True) if cleaned_parts else df
+
+    if removed_parts:
+        removed_df = pd.concat(removed_parts, ignore_index=True)
+        result.attrs["removed_outliers"] = removed_df
+
+    return result
 
 
 def compute_stats(values, dimension: str = "", dim_value: str = "") -> SalaryStats:
@@ -136,4 +187,18 @@ def trend_comparison(df: pd.DataFrame, config: SearchConfig) -> dict:
         lines.append(f"岗位维度：{top_title.dimension_value}薪资最高({top_title.mean}K)")
 
     result["summary_text"] = "；".join(lines)
+
+    # ── 样本量信度分级（P4改进）──
+    def _sample_confidence(count: int) -> dict:
+        if count >= 50:
+            return {"level": "高", "message": "样本充足，统计结论可信度较高。"}
+        elif count >= 20:
+            return {"level": "中", "message": "样本量适中，统计趋势可参考但分位数值存在偏差可能。"}
+        elif count >= 10:
+            return {"level": "低", "message": "样本量偏少(<20)，建议扩大搜索范围(放宽经验/学历限制或增加页数)以获得更可靠的结论。"}
+        else:
+            return {"level": "极低", "message": "样本量严重不足(<10)，当前统计结果仅能作为初步参考，强烈建议调整搜索条件、切换数据源或补充手工数据。"}
+
+    result["confidence"] = _sample_confidence(overall.count)
+
     return result
