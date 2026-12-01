@@ -4,9 +4,11 @@ import pickle
 import logging
 import time
 
+import paths
+
 logger = logging.getLogger(__name__)
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DATA_DIR = paths.DATA_DIR
 
 
 def _cookie_path(site: str) -> str:

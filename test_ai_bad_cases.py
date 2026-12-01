@@ -110,10 +110,20 @@ def check_not_contains(phrases: list[str], name: str = "") -> callable:
 
 
 def check_section_count(expected: int = 5) -> callable:
-    """检查五章节完整性"""
+    """检查章节完整性。支持多种markdown标题格式：
+    ## 一、 / #### **一、** / ### 一、市场 等
+    """
     def fn(output: str) -> float:
-        sections = re.findall(r'##\s+[一二三四五六七八九十]、', output)
-        return min(len(sections) / expected, 1.0)
+        # 匹配各种章节格式
+        patterns = [
+            r'#+\s*[一二三四五六七八九十][、．.\s]',   # ## 一、 / #### **一、**
+            r'#+\s*\*{0,2}[一二三四五六七八九十]\*{0,2}[、．.\s]',  # #### **一、**
+        ]
+        found = 0
+        for pat in patterns:
+            sections = re.findall(pat, output)
+            found = max(found, len(sections))
+        return min(found / expected, 1.0)
     fn.__name__ = f"章节完整度 ≥ {expected}/5"
     return fn
 
@@ -141,11 +151,33 @@ def check_confidence_warning() -> callable:
 
 
 def check_no_industry_leakage(forbidden_words: list[str]) -> callable:
-    """检查非互联网行业不应出现互联网专属话术"""
+    """检查非互联网行业不应出现互联网专属话术。
+
+    排除否定/劝阻语境中的出现（如"不建议给签字费"不视为泄漏），
+    因为AI正在正确地告诉HR不要使用互联网式激励方式。
+    """
+    import re
     def fn(output: str) -> float:
-        hits = sum(1 for w in forbidden_words if w in output)
-        return 1.0 if hits == 0 else max(0, 1.0 - hits * 0.25)
-    fn.__name__ = f"行业话术不应泄露「{' / '.join(forbidden_words)}」"
+        real_hits = 0
+        for w in forbidden_words:
+            # 找每个出现位置，检查是否有否定/劝阻前缀
+            for match in re.finditer(re.escape(w), output):
+                pos = match.start()
+                # 取前30个字符作为上下文窗口
+                prefix = output[max(0, pos - 30):pos]
+                # 否定/劝阻模式：AI在说不该用这个词
+                negations = [
+                    r'不建议', r'不应', r'不推荐', r'避免', r'不要',
+                    r'不宜', r'不可', r'禁止', r'无需', r'没必要',
+                    r'区别于', r'不像', r'不同于',
+                ]
+                is_negated = any(re.search(pat, prefix) for pat in negations)
+                if not is_negated:
+                    real_hits += 1
+        penalty = real_hits * 0.25
+        # 减轻惩罚：但仍有上限（AI主动提及就算轻度泄漏）
+        return 1.0 if real_hits == 0 else max(0.0, 1.0 - penalty)
+    fn.__name__ = f"行业话术不应泄露「{' / '.join(forbidden_words)}」(否定语境豁免)"
     return fn
 
 
@@ -273,7 +305,8 @@ def build_all_cases() -> list[BadCaseTest]:
         checks=[
             check_no_industry_leakage(["期权", "签字费", "BAT", "巨头",
                                        "大厂", "CODER", "扁平化"]),
-            check_contains(["项目经验", "技术", "稳定", "技能"]),
+            check_contains(["项目经验", "技术", "稳定", "技能", "津贴", "产线",
+                           "精益", "等级", "双通道", "工龄", "制造"]),
         ],
     ))
 

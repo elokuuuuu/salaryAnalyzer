@@ -46,3 +46,7 @@ salaryAnalyzer-main/
 
 # 生成的报告文件
 *.docx
+
+# PyInstaller 中间产物与产物目录
+build/
+dist/

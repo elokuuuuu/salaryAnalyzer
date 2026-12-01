@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import requests
 
+import paths
 from models import JobListing, SearchConfig
 from config import (
     EXPERIENCE_LEVELS, EDUCATION_LEVELS,
@@ -78,8 +79,7 @@ BOSS_INDUSTRY_CODES = {
 def _load_city_codes() -> dict:
     """从api/site.json.txt加载完整城市编码映射"""
     import json as _json
-    site_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "api", "site.json.txt")
+    site_path = paths.asset("api", "site.json.txt")
     codes = {}
     try:
         with open(site_path, "r", encoding="utf-8") as f:
@@ -113,8 +113,7 @@ def _load_city_codes() -> dict:
 def _load_industry_codes() -> dict:
     """从api/industry.txt加载BOSS行业编码 (行业名→code)"""
     import json as _json
-    ind_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "api", "industry.txt")
+    ind_path = paths.asset("api", "industry.txt")
     codes = {}
     try:
         with open(ind_path, "r", encoding="utf-8") as f:
@@ -153,8 +152,7 @@ def _init_data():
 def _load_position_codes() -> dict:
     """从api/cityForPosition.json.txt加载岗位编码 (岗位名→code)"""
     import json as _json
-    pos_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "api", "cityForPosition.json.txt")
+    pos_path = paths.asset("api", "cityForPosition.json.txt")
     codes = {}
     try:
         with open(pos_path, "r", encoding="utf-8") as f:
@@ -185,8 +183,7 @@ def _load_industry_hierarchy():
     """加载公司行业层级结构"""
     global _INDUSTRY_HIERARCHY
     import json as _json
-    ind_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "api", "industry.txt")
+    ind_path = paths.asset("api", "industry.txt")
     result = []
     try:
         with open(ind_path, "r", encoding="utf-8") as f:
@@ -227,8 +224,7 @@ def _load_position_hierarchy():
     """加载岗位层级结构到_POSITION_HIERARCHY"""
     global _POSITION_HIERARCHY
     import json as _json
-    pos_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "api", "cityForPosition.json.txt")
+    pos_path = paths.asset("api", "cityForPosition.json.txt")
     result = []
     try:
         with open(pos_path, "r", encoding="utf-8") as f:
@@ -387,6 +383,18 @@ def get_industry_code(industry_name: str) -> str:
     return ""
 
 
+class LoginRequiredException(Exception):
+    """BOSS 需要用户登录/验证，且自动兜底超时未恢复。
+
+    search() 抛出此异常后，由上层(MCP search_jobs 工具)捕获并返回 need_login 信号，
+    前端据此提示用户在浏览器完成登录后点击「继续」。
+    """
+
+
+class AccountRestrictedException(Exception):
+    """BOSS 账号被风控限制（code=32），无法自动解除，需等待或手动登录验证。"""
+
+
 class BossSpider:
     """BOSS直聘抓取器 — DrissionPage维护Cookie + raw socket调API"""
 
@@ -397,6 +405,10 @@ class BossSpider:
 
     # BOSS浏览器固定调试端口（避免每次auto_port产生不同端口）
     _BOSS_DEBUG_PORT = 9527
+
+    # 类级缓存：上次 Cookie 验证时间戳（MCP 进程常驻，跨实例共享）
+    _last_cookie_validate_time = 0.0
+    COOKIE_VALIDATE_INTERVAL = 600  # 10分钟内不重复打 API 验证 cookie
 
     def _ensure_browser(self, headless: bool = False):
         """启动或获取DrissionPage浏览器实例（固定端口+持久化profile）"""
@@ -414,8 +426,7 @@ class BossSpider:
             co.set_argument('--silent-debugger-extension-api')
             # 持久化用户目录，保留BOSS登录状态
             import os as _os
-            user_data = _os.path.join(_os.path.dirname(
-                _os.path.abspath(__file__)), "data", "boss_edge_profile")
+            user_data = paths.data_path("boss_edge_profile")
             _os.makedirs(user_data, exist_ok=True)
             co.set_user_data_path(user_data)
             # 固定调试端口，确保每次连接到同一个浏览器实例
@@ -441,8 +452,7 @@ class BossSpider:
         return os.path.exists(self._cookie_path())
 
     def _cookie_path(self) -> str:
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "data", "cookies_boss.json")
+        return paths.data_path("cookies_boss.json")
 
     def save_cookies(self):
         if self.cookies:
@@ -470,8 +480,13 @@ class BossSpider:
             age_h = (time.time() - data.get("saved_at", 0)) / 3600
             if not self.cookies:
                 return False
-            # 快速验证：试调一次API
+            # 快速验证（带缓存）：10分钟内已验证过则跳过，避免每次搜索都打验证请求触发风控
+            now = time.time()
+            if now - BossSpider._last_cookie_validate_time < BossSpider.COOKIE_VALIDATE_INTERVAL:
+                logger.info("Cookie %d秒内已验证，跳过重复探测", BossSpider.COOKIE_VALIDATE_INTERVAL)
+                return True
             result = self._api_call("Java", "100010000", 1)
+            BossSpider._last_cookie_validate_time = now
             if result is None:
                 # 网络错误 — 保留cookie，可能是临时问题
                 logger.warning("BOSS Cookie验证网络失败，保留Cookie(%d条, %.1f小时前)",
@@ -490,9 +505,9 @@ class BossSpider:
                 return False
             else:
                 msg = result.get("message", "")[:60]
-                if code == 37:
-                    # code=37 环境异常 — 弹窗让用户人机验证
-                    logger.warning("BOSS环境异常(code=37)在Cookie验证时触发，弹窗等待用户操作...")
+                if code in (37, 200404):
+                    # code=37 环境异常 / code=200404 用户未登录 — 弹窗让用户验证/登录
+                    logger.warning("BOSS异常(code=%s)在Cookie验证时触发，弹窗等待用户操作...", code)
                     if self._handle_verify("100010000", "Java"):
                         logger.info("验证通过，Cookie已同步")
                         return True
@@ -504,6 +519,8 @@ class BossSpider:
                     logger.warning("BOSS Cookie验证返回code=%s msg=%s，保留Cookie",
                                    code, msg)
                     return True  # 乐观假设有效
+        except LoginRequiredException:
+            raise
         except Exception as e:
             logger.warning("BOSS Cookie加载异常: %s，保留文件", e)
             return False
@@ -517,7 +534,7 @@ class BossSpider:
         self.save_cookies()
 
     def login(self) -> bool:
-        """打开浏览器弹窗登录BOSS直聘（CLI用，含input等待）"""
+        """打开浏览器弹窗登录BOSS直聘"""
         if not self._ensure_browser():
             return False
         try:
@@ -527,13 +544,17 @@ class BossSpider:
             cur = self.page.url
             if 'passport' in cur or 'web/user' in cur or 'login' in cur:
                 logger.info("请在浏览器窗口中完成BOSS直聘登录")
-                print("\n" + "=" * 50)
-                print("请在浏览器窗口中完成BOSS直聘登录（手机号+验证码）")
-                print("登录成功后按 Enter 继续...")
-                print("=" * 50 + "\n")
-                input()
-                self.page.get(start_url)
-                time.sleep(3)
+                if self._is_mcp_mode():
+                    logger.info("[MCP] 等待用户在浏览器中登录（轮询检测，最长5分钟）...")
+                    self._poll_login(start_url)
+                else:
+                    print("\n" + "=" * 50)
+                    print("请在浏览器窗口中完成BOSS直聘登录（手机号+验证码）")
+                    print("登录成功后按 Enter 继续...")
+                    print("=" * 50 + "\n")
+                    input()
+                    self.page.get(start_url)
+                    time.sleep(3)
             else:
                 logger.info("浏览器已有登录会话，自动同步Cookie")
             self._sync_cookies()
@@ -553,7 +574,201 @@ class BossSpider:
         return self.login()
 
     def search(self, config: SearchConfig) -> list[JobListing]:
-        """通过raw socket POST API搜索岗位"""
+        """通过浏览器导航 + 滚动 + 抓 DOM 搜索岗位。
+
+        参考 get_jobs（Playwright）思路：让真实浏览器加载搜索结果页、模拟滚动加载，
+        再抓取岗位卡片 DOM。相比原来用 requests 直连 /wapi/zpgeek/search/joblist.json，
+        请求由浏览器自身发出、指纹更接近真人，被风控的概率大幅降低。
+        """
+        if not self.cookies:
+            if not self.ensure_login():
+                return []
+
+        jobs = []
+        query = config.keywords or " ".join(get_job_titles(config.industry)[:2])
+        city_code = get_city_code(config.region)
+
+        # 计算筛选参数（多选时逗号拼接，全部选中时不传参）
+        exp_code = ""
+        if config.experience_levels and len(config.experience_levels) < len(EXPERIENCE_LEVELS):
+            codes = [BOSS_EXP_CODES.get(l, "") for l in config.experience_levels]
+            codes = [c for c in codes if c]
+            exp_code = ",".join(codes) if codes else ""
+        degree_code = ""
+        if config.education_levels and len(config.education_levels) < len(EDUCATION_LEVELS):
+            codes = [BOSS_DEGREE_CODES.get(l, "") for l in config.education_levels]
+            codes = [c for c in codes if c]
+            degree_code = ",".join(codes) if codes else ""
+        job_type_code = BOSS_JOBTYPE_CODES.get(config.job_type, "") if config.job_type else ""
+        scale_code = BOSS_SCALE_CODES.get(config.company_scale, "") if config.company_scale else ""
+        industry_code = config.industry_code if config.industry_code else get_industry_code(config.industry)
+        salary_code = get_salary_api_codes(config.salary_min, config.salary_max)
+        stage_code = BOSS_STAGE_CODES.get(config.financing_stage, "") if config.financing_stage else ""
+        position_code = config.position_codes
+
+        # 构建搜索页 URL（get_jobs 使用 /web/geek/job）
+        params = [f'city={city_code}', f'query={quote(query)}']
+        if exp_code:
+            params.append(f'experience={exp_code}')
+        if degree_code:
+            params.append(f'degree={degree_code}')
+        if job_type_code:
+            params.append(f'jobType={job_type_code}')
+        if scale_code:
+            params.append(f'scale={scale_code}')
+        if industry_code:
+            params.append(f'industry={industry_code}')
+        if salary_code:
+            params.append(f'salary={salary_code}')
+        if stage_code:
+            params.append(f'stage={stage_code}')
+        if position_code:
+            params.append(f'position={position_code}')
+        search_url = 'https://www.zhipin.com/web/geek/job?' + '&'.join(params)
+
+        logger.info("BOSS搜索(浏览器): query=%s city=%s", query, city_code)
+
+        if not self._ensure_browser(headless=False):
+            logger.warning("浏览器启动失败")
+            return []
+
+        self.page.get(search_url)
+        time.sleep(random.uniform(3, 5))
+
+        # 处理登录/风控重定向
+        cur = self.page.url or ""
+        if 'passport' in cur or 'login' in cur or 'verify' in cur or 'safe' in cur:
+            logger.warning("[搜索] 跳转到登录/验证页: %s", cur)
+            if not self._handle_verify(city_code, query):
+                raise LoginRequiredException(
+                    "BOSS 直聘需要登录。请在浏览器中完成登录后，回到对话页点击「我已登录，继续」。"
+                )
+            # 验证/登录通过后，重新导航到搜索页
+            self.page.get(search_url)
+            time.sleep(random.uniform(2, 3))
+
+        # 等待列表渲染
+        try:
+            self.page.ele('ul.rec-job-list', timeout=10)
+        except Exception:
+            pass
+        time.sleep(random.uniform(1, 2))
+
+        # 模拟滚动加载更多岗位
+        max_scrolls = max(3, min(config.max_pages, 4)) * 3
+        for _ in range(max_scrolls):
+            try:
+                self.page.scroll.down(random.randint(600, 1000))
+            except Exception:
+                break
+            time.sleep(random.uniform(1, 3))
+
+        # 抓取岗位卡片
+        jobs = self._scrape_job_cards(config)
+
+        if not jobs:
+            # 没抓到：区分「账号被风控」和「真无数据」，避免误报
+            body_text = ""
+            try:
+                body_text = (self.page.ele('body', timeout=2).text or "")[:2000]
+            except Exception:
+                body_text = ""
+            if any(k in body_text for k in ("访问受限", "账号异常", "异常访问", "频繁操作", "被限制")):
+                raise AccountRestrictedException(
+                    "BOSS 账号被风控限制（访问受限），请稍后重试或手动登录验证"
+                )
+
+        # 本地二次筛选：按用户精确薪资区间过滤
+        if config.salary_min > 0 or config.salary_max > 0:
+            before = len(jobs)
+            jobs = [j for j in jobs
+                    if _salary_in_range(j, config.salary_min, config.salary_max)]
+            logger.info("薪资本地筛选: %d -> %d 条 (区间 %.0f-%.0fK)",
+                        before, len(jobs), config.salary_min, config.salary_max)
+
+        return jobs
+
+    def _scrape_job_cards(self, config) -> list[JobListing]:
+        """从当前页面抓取岗位卡片 DOM，解析成 JobListing 列表"""
+        jobs = []
+        try:
+            cards = self.page.eles('li.job-card-box')
+        except Exception as e:
+            logger.warning("抓取岗位卡片失败: %s", e)
+            cards = []
+        for card in cards:
+            try:
+                title = self._card_text(card, ['a.job-name', '.job-name'])
+                company = self._card_text(card, ['span.boss-name', '.company-name', 'h3.name a'])
+                salary_desc = self._card_text(card, ['span.salary', '.salary'])
+                if not salary_desc:
+                    salary_desc = self._extract_salary(card.text or "")
+                tags = self._card_tags(card, 'ul.tag-list li')
+                exp, edu = self._classify_tags(tags)
+
+                smin, smax = _parse_boss_salary(salary_desc or "面议")
+                jobs.append(JobListing(
+                    title=title or "未知",
+                    company=company or "未知",
+                    location=config.region,
+                    salary_min=smin, salary_max=smax,
+                    experience=exp, education=edu,
+                    company_scale="",
+                    industry=config.industry,
+                    source="BOSS直聘",
+                    job_type=config.job_type or "全职",
+                ))
+            except Exception as e:
+                logger.debug("解析卡片失败: %s", e)
+                continue
+        logger.info("BOSS浏览器抓取: %d 条岗位", len(jobs))
+        return jobs
+
+    @staticmethod
+    def _card_text(card, selectors):
+        """从卡片中按多个候选选择器取第一个非空文本"""
+        for sel in selectors:
+            try:
+                el = card.ele(sel, timeout=1)
+                if el is not None and el.text and el.text.strip():
+                    return el.text.strip()
+            except Exception:
+                continue
+        return ""
+
+    @staticmethod
+    def _card_tags(card, selector):
+        """取卡片标签文本列表"""
+        try:
+            return [el.text.strip() for el in card.eles(selector)
+                    if el.text and el.text.strip()]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _extract_salary(text):
+        """从卡片文本里正则提取薪资描述"""
+        import re
+        m = re.search(
+            r'(\d+\s*-\s*\d+\s*K|\d+\s*K\s*-\s*\d+\s*K|\d+-\d+万|\d+万-\d+万|面议|\d+元/天)',
+            text or "")
+        return m.group(1) if m else "面议"
+
+    @staticmethod
+    def _classify_tags(tags):
+        """把标签列表归类为 (经验, 学历)"""
+        exp, edu = "经验不限", "学历不限"
+        for t in tags:
+            e = _map_boss_field(t, EXPERIENCE_LEVELS, None)
+            if e in EXPERIENCE_LEVELS and e != "经验不限":
+                exp = e
+            d = _map_boss_field(t, EDUCATION_LEVELS, None)
+            if d in EDUCATION_LEVELS and d != "学历不限":
+                edu = d
+        return exp, edu
+
+    def _search_via_api(self, config: SearchConfig) -> list[JobListing]:
+        """(备用) 通过 requests 直连 API 搜索岗位（浏览器抓取失败时兜底，尽量少用）"""
         if not self.cookies:
             if not self.ensure_login():
                 return []
@@ -597,7 +812,7 @@ class BossSpider:
                     position_code or "-")
 
         for page in range(1, min(config.max_pages + 1, 5)):
-            time.sleep(random.uniform(5, 8))
+            time.sleep(random.uniform(8, 15))
             result = self._api_call(query, city_code, page, exp_code, degree_code,
                                     job_type_code, scale_code,
                                     industry_code, salary_code, stage_code,
@@ -609,8 +824,11 @@ class BossSpider:
             if code != 0:
                 msg = result.get("message", "")
                 logger.warning("BOSS API code=%s msg=%s", code, msg[:100])
-                # code=37: 环境异常，弹窗让用户人工验证后重试
-                if code == 37:
+                # code=32 账号行为异常被风控限制 — 无法自动解除，抛异常让上层明确告知用户
+                if code == 32:
+                    raise AccountRestrictedException(f"BOSS 账号被风控限制(code=32)：{msg}")
+                # code=37 环境异常 / code=200404 用户未登录 — 弹窗让用户验证/登录后重试
+                if code in (37, 200404):
                     if self._handle_verify(city_code, query):
                         logger.info("验证后重试第%d页API调用...", page)
                         time.sleep(random.uniform(3, 5))
@@ -788,12 +1006,11 @@ class BossSpider:
             self._heartbeat_stop.set()
 
     def _handle_verify(self, city_code: str, query: str) -> bool:
-        """BOSS环境异常(code=37)时弹窗让用户人工处理
+        """BOSS环境异常(code=37)时处理风控验证
 
-        不关闭浏览器——如果已有浏览器窗口则复用，只弹tkinter提示。
+        MCP模式下：明确提示用户到浏览器完成验证，轮询检测完成后自动继续。
         """
-        import tkinter.messagebox as mb
-        logger.info("[验证] 准备弹窗提示用户...")
+        logger.info("[风控] BOSS 触发反爬验证(code=37)...")
         # 确保浏览器存在且可见（已有则复用，不开新的）
         if not self._ensure_browser(headless=False):
             return False
@@ -807,44 +1024,90 @@ class BossSpider:
             cur = self.page.url
 
             if 'passport' in cur or 'login' in cur:
-                logger.warning("[验证] BOSS跳转到登录页，Cookie已过期")
-                mb.showinfo("BOSS直聘 — 需要重新登录",
-                    "Cookie 已过期，请在浏览器中重新登录 BOSS直聘。\n\n"
-                    "登录完成后点击「确定」继续。")
-                self.page.get(verify_url)
-                time.sleep(3)
+                # 登录场景：Cookie 过期
+                logger.warning("[风控] BOSS跳转到登录页，Cookie已过期")
+                if self._is_mcp_mode():
+                    logger.info("[风控] ⚠️ 请在浏览器窗口中完成 BOSS 登录，登录后会自动继续")
+                    # 短兜底：探测 API 是否恢复 code=0（最多约 20 秒）。
+                    # 取代之前的 _wait_until_page_ready 用 URL 关键字判断「登录完成」——那会误判。
+                    if self._wait_until_api_recovered(city_code, query, timeout_seconds=20):
+                        self._sync_cookies()
+                        self.save_cookies()
+                        if len(self.cookies) >= 3:
+                            self.start_heartbeat()
+                        return True
+                    # 兜底时间内未恢复 → 抛异常，由 search_jobs 返回 need_login，前端点「继续」续跑
+                    logger.warning("[风控] 登录兜底超时，交由前端「继续」按钮续跑")
+                    raise LoginRequiredException(
+                        "BOSS 直聘需要登录。请在浏览器中完成登录后，回到对话页点击「我已登录，继续」。"
+                    )
+                else:
+                    import tkinter.messagebox as mb
+                    mb.showinfo("BOSS直聘 — 需要重新登录",
+                        "Cookie 已过期，请在浏览器中重新登录 BOSS直聘。\n\n"
+                        "登录完成后点击「确定」继续。")
+                    self.page.get(verify_url)
+                    time.sleep(3)
                 self._sync_cookies()
                 self.save_cookies()
                 if len(self.cookies) >= 3:
                     self.start_heartbeat()
                     return True
-                mb.showwarning("BOSS直聘", "未检测到登录状态，请重试。")
                 return False
 
-            # 人机验证场景
-            logger.info("[验证] 等待用户完成人机验证...")
-            mb.showinfo("BOSS直聘 — 人机验证",
-                "请在浏览器中完成人机验证（滑动验证码等）。\n\n"
-                "验证通过后点击「确定」继续。")
-            # 等待一会儿确认
-            for i in range(12):
-                time.sleep(5)
-                try:
-                    cur = self.page.url
-                except Exception:
-                    continue
-                if 'geek/jobs' in cur and 'passport' not in cur:
-                    logger.info("[验证] 页面已恢复正常，同步Cookie")
-                    self._sync_cookies()
-                    self.save_cookies()
-                    self.start_heartbeat()
-                    return True
-            logger.warning("[验证] 等待超时")
-            mb.showwarning("BOSS直聘", "验证等待超时，请重试。")
+            # 人机验证场景（滑动验证码）：页面正常但 API 被风控
+            logger.info("[风控] ⚠️ 请在浏览器窗口中完成 BOSS 人机验证（滑动验证码）")
+            logger.info("[风控] 验证完成后系统会自动重试，请保持浏览器窗口打开")
+            # 等待用户完成验证，期间每 5 秒检测 API 是否恢复
+            verified = self._wait_until_api_recovered(city_code, query, timeout_seconds=90)
+            if verified:
+                logger.info("[风控] ✅ 验证完成，API 已恢复")
+                self._sync_cookies()
+                self.save_cookies()
+                self.start_heartbeat()
+                return True
+            logger.warning("[风控] ❌ 验证等待超时(90秒)，请完成验证后重新发送请求")
             return False
         except Exception as e:
             logger.warning("[验证] 异常: %s", e)
             return False
+
+    @staticmethod
+    def _is_mcp_mode() -> bool:
+        """检测是否在MCP Server环境下运行（stdin被JSON-RPC占用）"""
+        return os.environ.get('MCP_MODE', '').lower() in ('1', 'true', 'yes')
+
+    def _poll_login(self, target_url: str, timeout_seconds: int = 300) -> bool:
+        """MCP 模式下轮询等待用户完成登录：探测 API 是否恢复 code=0。
+
+        target_url 为登录前跳转的目标列表页（保持调用签名一致，内部未使用）。
+        判断依据是 API 返回 code=0，而非 URL 关键字（URL 关键字会误判）。
+        """
+        logger.info("[登录] 轮询等待登录完成（最长 %d 秒）...", timeout_seconds)
+        # 与 login() 中的 start_url 保持一致（北京 + Java）做轻量探测
+        return self._wait_until_api_recovered("101010100", "Java", timeout_seconds=timeout_seconds)
+
+    def _wait_until_api_recovered(self, city_code: str, query: str, timeout_seconds: int = 90) -> bool:
+        """等待风控解除：定期轻量探测 API，验证通过即返回 True"""
+        for i in range(timeout_seconds // 5):
+            time.sleep(5)
+            # 探测：重新调一次 API 看 code 是否恢复
+            try:
+                # 关键修复：每次探测前先从浏览器同步最新 Cookie。
+                # 用户完成滑动验证码后，浏览器会拿到新的反爬 token，
+                # 必须同步回 self.cookies，否则 _api_call 一直用旧 cookie 拿到 code=37。
+                self._sync_cookies()
+                result = self._api_call(query, city_code, 1, "", "", "", "", "", "", "", "")
+                if result is not None and result.get("code") == 0:
+                    logger.info("[风控] API 探测成功(code=0)，风控已解除")
+                    return True
+                if result is not None:
+                    logger.info("[风控] API 探测 code=%s，继续等待验证...", result.get("code"))
+            except Exception as e:
+                logger.debug("[风控] 探测异常: %s", e)
+            if i % 4 == 0 and i > 0:  # 每20秒提示一次
+                logger.info("[风控] 仍在等待验证完成(%ds/%ds)...", i * 5, timeout_seconds)
+        return False
 
     def close(self):
         self.stop_heartbeat()
@@ -923,9 +1186,7 @@ def boss_cancel_login():
 
 
 def boss_has_cookies() -> bool:
-    return os.path.exists(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "data", "cookies_boss.json"))
+    return os.path.exists(paths.data_path("cookies_boss.json"))
 
 
 def boss_verify_cookies() -> bool:

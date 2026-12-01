@@ -11,6 +11,7 @@ from urllib.parse import quote
 import requests
 from bs4 import BeautifulSoup
 
+import paths
 from models import JobListing, SearchConfig
 from boss_scraper import _salary_in_range
 from config import (
@@ -41,8 +42,7 @@ def _get_edge_driver(headless: bool = True, for_login: bool = False):
     options = Options()
 
     # 智联需要持久化profile来继承security clearance
-    user_data = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "data", "edge_profile")
+    user_data = paths.data_path("edge_profile")
     options.add_argument(f"--user-data-dir={user_data}")
     options.add_argument("--profile-directory=Default")
 
@@ -72,7 +72,7 @@ def _get_edge_driver(headless: bool = True, for_login: bool = False):
     options.add_argument(f"--user-agent={ua}")
 
     driver_paths = [
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "msedgedriver.exe"),
+        paths.asset("msedgedriver.exe"),
         "msedgedriver.exe",
     ]
     service = None
@@ -175,9 +175,7 @@ def cancel_login():
 
 
 def zhaopin_has_cookies() -> bool:
-    return os.path.exists(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "data", "cookies_zhaopin.json"))
+    return os.path.exists(paths.data_path("cookies_zhaopin.json"))
 
 
 def zhaopin_verify_cookies() -> bool:
@@ -239,8 +237,7 @@ class SeleniumZhaopinScraper:
     # ========== Cookie 持久化（JSON格式，同BOSS） ==========
 
     def _cookie_path(self) -> str:
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "data", "cookies_zhaopin.json")
+        return paths.data_path("cookies_zhaopin.json")
 
     def save_cookies(self):
         if self.cookies:
@@ -442,8 +439,7 @@ class SeleniumZhaopinScraper:
         """清理使用当前profile目录的Edge残留进程"""
         try:
             import subprocess
-            profile_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                      "data", "edge_profile")
+            profile_dir = paths.data_path("edge_profile")
             profile_dir = os.path.abspath(profile_dir).replace("\\", "\\\\")
             result = subprocess.run(
                 ['wmic', 'process', 'where', 'name="msedge.exe"', 'get', 'commandline,processid'],
@@ -608,8 +604,7 @@ class SeleniumZhaopinScraper:
                                     page, MAX_RETRIES, cur_url[:100], len(html))
                     # 调试：保存HTML到文件以便分析页面结构
                     if page == 1:
-                        dump_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                "data", "zhaopin_debug.html")
+                        dump_path = paths.data_path("zhaopin_debug.html")
                         os.makedirs(os.path.dirname(dump_path), exist_ok=True)
                         with open(dump_path, "w", encoding="utf-8") as f:
                             f.write(html)

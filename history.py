@@ -6,12 +6,12 @@ import sqlite3
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 
+import paths
 from models import JobListing, SearchConfig, SalaryStats
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "data", "search_history.db")
+DB_PATH = paths.data_path("search_history.db")
 
 # ── 数据库初始化 ──
 

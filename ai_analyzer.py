@@ -3,10 +3,11 @@ import logging
 import os
 from openai import OpenAI
 
+import paths
+
 logger = logging.getLogger(__name__)
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "data", "deepseek_config.txt")
+CONFIG_FILE = paths.data_path("deepseek_config.txt")
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 
@@ -35,6 +36,54 @@ def has_api_key() -> bool:
     return bool(key)
 
 
+# ── 行业知识缓存（避免重复API调用）──
+_INDUSTRY_CONTEXT_CACHE: dict[str, str] = {}
+
+
+def _generate_industry_context(industry: str) -> str:
+    """调用AI生成行业特定的薪酬分析上下文（带缓存）
+
+    用于在分析前让AI建立行业认知，替代静态Few-shot示例中的互联网术语。
+    对非互联网行业，生成专属的激励方式、术语和关注点。
+    """
+    if not industry or industry in ("不限", "互联网/IT", "电子商务",
+                                     "计算机软件", "计算机硬件", "网络游戏"):
+        return ""  # 互联网行业不需要额外上下文
+
+    # 命中缓存
+    if industry in _INDUSTRY_CONTEXT_CACHE:
+        logger.info("行业上下文命中缓存: %s", industry)
+        return _INDUSTRY_CONTEXT_CACHE[industry]
+
+    api_key, base_url = load_config()
+    if not api_key:
+        return ""
+
+    prompt = (
+        f'你是{industry}行业的资深HRBP。请用150字以内简要介绍该行业的薪酬与招聘特点：\n'
+        f'1. 常用激励方式（注意：不用互联网的期权/签字费/RSU）\n'
+        f'2. 招聘术语（3-5个该行业HR常用关键词，用顿号分隔）\n'
+        f'3. 薪资谈判核心关注点\n'
+        f'直接输出，不用标题。'
+    )
+
+    try:
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        response = client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=250,
+        )
+        context = response.choices[0].message.content.strip()
+        _INDUSTRY_CONTEXT_CACHE[industry] = context
+        logger.info("行业上下文已生成: %s (%d chars)", industry, len(context))
+        return context
+    except Exception as e:
+        logger.warning("行业上下文生成失败(%s): %s", industry, e)
+        return ""
+
+
 def build_prompt(summary: dict, df) -> str:
     overall = summary.get("overall")
     if overall is None or overall.count == 0:
@@ -49,9 +98,13 @@ def build_prompt(summary: dict, df) -> str:
     # ── 整体数据 ──
     lines.append(f"\n## 整体数据")
     lines.append(f"- 样本量: {overall.count} 条 | 均薪: {overall.mean}K | 中位数: {overall.median}K")
-    lines.append(f"- 分位: P25={overall.p25}K | P50={overall.median}K | P75={overall.p75}K | P90={overall.p90}K")
-    dispersion = round(overall.p75 - overall.p25, 1)
-    lines.append(f"- 薪资离散度(P75-P25): {dispersion}K（值越大说明市场定价越不统一）")
+    if overall.count >= 10:
+        lines.append(f"- 分位: P25={overall.p25}K | P50={overall.median}K | P75={overall.p75}K | P90={overall.p90}K")
+        dispersion = round(overall.p75 - overall.p25, 1)
+        lines.append(f"- 薪资离散度(P75-P25): {dispersion}K（值越大说明市场定价越不统一）")
+    else:
+        # 样本<10时不提供分位值，从源头防止AI引用无统计意义的分位数
+        lines.append("- 分位值和离散度因样本量不足，不予提供。请勿在报告中引用P25/P50/P75/P90。")
 
     # ── 行业对标（从config取基准数据） ──
     try:
@@ -127,8 +180,28 @@ def build_prompt(summary: dict, df) -> str:
         for s in by_industry[:8]:
             lines.append(f"- {s.dimension_value}: 均{s.mean}K / 中{s.median}K / 样本{s.count}")
 
-    # ── 输出要求（HR决策导向） ──
-    lines.append("""
+    # ── 输出要求（HR决策导向，样本量分级）──
+    if overall.count < 10:
+        # 极小样本：不用任何五章节模板，AI不会看到"P25/P50/P75/激进策略"等字眼
+        lines.append(f"""
+
+⚠️ 样本量严重不足（仅{overall.count}条）。你必须按以下结构输出「数据快照」：
+
+## 一、市场概况（仅供参考）
+- 用自然语言描述当前的岗位和城市特征
+- 可以引用均薪和中位数，但每个数字后标注「（仅供参考，样本仅{overall.count}条）」
+
+## 二、数据限制说明
+- 明确告知HR：所有统计量仅代表这{overall.count}条搜索结果的快照，不代表市场
+- 强调不可用于offer薪资决策
+
+## （可选）三、扩大搜索建议
+- 具体建议如何调整搜索条件以获取更多数据
+
+总字数控制在300-400字。直接输出，不要复述数据表格。""")
+    else:
+        # 正常/小样本：五章节报告模板
+        lines.append("""
 请以「薪酬顾问报告」格式输出，每部分必须包含具体数字，不要空洞的建议：
 
 ## 一、市场薪酬定位
@@ -139,7 +212,7 @@ def build_prompt(summary: dict, df) -> str:
 按岗位逐个给出：
 - **建议薪资区间**：保守策略(能招到人)、均衡策略(有竞争力)、激进策略(抢人) 分别多少钱
 - **薪资弹性**：该岗位P75-P25差值大不大？大的话说明什么？
-- **谈判策略**：这个岗位候选人多不多？薪资空间大不大？该不该给签字费/期权？
+- **谈判策略**：这个岗位候选人多不多？薪资空间大不大？适合什么样的激励方式？
 
 ## 三、薪资成长性与人才梯队
 - 哪些经验/学历跃迁带来的薪资涨幅最大？
@@ -158,19 +231,17 @@ def build_prompt(summary: dict, df) -> str:
 
 请直接输出，不用复述数据表格。每个结论都要带数字依据。总字数600-800字。""")
 
-    # ── 样本量信度警告（P4改进）──
-    if overall.count < 20:
-        if overall.count < 10:
-            conf_msg = (
-                f"[重要提示] 当前样本量仅{overall.count}条，统计结论信度极低。"
-                "强烈建议扩大搜索范围（放宽经验/学历限制或增加搜索页数）后重新分析。"
-                "请在报告开头用加粗文字标注此限制。"
-            )
-        else:
-            conf_msg = (
-                f"[注意] 当前样本量仅{overall.count}条，统计结论信度有限，"
-                "分位数值可能存在偏差。建议在报告中提及样本量限制。"
-            )
+    # ── 小样本信度约束（10 ≤ count < 20：每章末尾强制附加信度声明）──
+    if 10 <= overall.count < 20:
+        # 小样本：每章末尾强制附加信度声明
+        conf_msg = (
+            f"[信度约束 — 样本量仅{overall.count}条] "
+            "你可以在报告中引用分位值，但必须在每个章节末尾（一至五每个章节）附上信度声明，"
+            "格式为：「[信度说明] 以上结论基于{overall.count}条样本，统计趋势可参考但分位数值存在偏差可能，"
+            "建议扩大搜索范围后重新验证。」"
+            "同时，在三档策略建议章节（第二章）中提醒HR：当前样本量不足以精确锚定薪资档位，"
+            "建议在实际出价前补充更大范围的搜索。"
+        )
         lines.append("\n" + conf_msg)
 
     # ── 高端岗位参考（P3改进：展示被剔除的高端值）──
@@ -192,17 +263,77 @@ def build_prompt(summary: dict, df) -> str:
 
 
 def build_prompt_v2(summary: dict, df) -> str:
-    """Few-shot增强版Prompt — 加入2个高质量示例，引导模型输出"""
+    """Few-shot增强版Prompt — 加入2个高质量示例，引导模型输出。
+
+    P1改进：行业边界声明 + 动态示例适配。
+    根据搜索配置的行业字段，在示例前注入行业适用边界声明，
+    防止互联网专属话术（期权/签字费）泄漏到传统行业。
+    """
     base = build_prompt(summary, df)
     if not base:
         return ""
 
-    few_shot = """
+    # ── 行业感知（P1改进：动态行业上下文 + Few-shot语义隔离）──
+    try:
+        config = summary.get("config")
+        industry = getattr(config, "industry", "") if config else ""
+    except Exception:
+        industry = ""
 
+    # 判断是否为互联网/IT行业
+    is_internet = industry in ("互联网/IT", "电子商务", "计算机软件",
+                                "计算机硬件", "网络游戏")
+
+    # ── 非互联网行业：AI实时生成行业定制知识（替代静态边界声明）──
+    dynamic_context = ""
+    if not is_internet and industry and industry != "不限":
+        dynamic_context = _generate_industry_context(industry)
+        if dynamic_context:
+            dynamic_context = f"""
+---
+
+## 行业定制知识（AI实时生成 — {industry}行业）
+
+以下是针对{industry}行业的薪酬与招聘特点，请以此作为分析的主要参考：
+
+{dynamic_context}
+
+**重要：上述{industry}行业知识优先于下方的静态示例。报告中的激励方式、术语和策略必须以{industry}行业特点为准。**"""
+            logger.info("动态行业上下文已注入: %s (%d chars)", industry, len(dynamic_context))
+
+    # ── 静态边界声明（作为兜底，当动态上下文不可用时）──
+    if dynamic_context:
+        # 有动态上下文时，简化静态声明，仅作结构参考说明
+        industry_boundary = """
+---
+
+## 参考示例（学习报告结构，行业策略以上方「行业定制知识」为准）
+
+以下两个示例仅用于学习报告的**结构和数据引用方式**，行业特定的策略和术语请以上方的「行业定制知识」为准。"""
+    else:
+        # 无动态上下文时，使用完整静态声明
+        industry_boundary = """
 ---
 
 ## 参考示例（学习以下报告的质量标准）
 
+**⚠️ 行业适用边界声明：**
+- 示例1（互联网/IT·深圳）的策略——股权激励等——**仅适用于互联网/IT/科技行业**。
+  传统行业（制造业、金融、教育、物流、建筑等）应使用项目奖金、绩效分红、技术津贴等方式替代。
+- 示例2（制造业·武汉）的策略——项目成长性、技术管理双通道——适用于制造、建筑、物流等传统实体行业。"""
+
+        if is_internet:
+            industry_boundary += """
+- 当前搜索行业为互联网/IT，请重点参考示例1的薪资策略和激励方式。"""
+        elif industry and industry != "不限":
+            industry_boundary += f"""
+- 当前搜索行业为「{industry}」，请参考示例2的传统行业分析方式，避免套用示例1的互联网策略。"""
+
+    # 组合：动态上下文 + 静态声明（动态在前，作为正向引导）
+    header = dynamic_context + industry_boundary if dynamic_context else industry_boundary
+
+    # ── 示例1：互联网/IT · 深圳 · Python开发 ──
+    example_internet = """
 ### 示例1：互联网/IT · 深圳 · Python开发
 
 ## 一、市场薪酬定位
@@ -213,16 +344,16 @@ def build_prompt_v2(summary: dict, df) -> str:
 **数据分析师（68条）**：保守15K/均衡19K/激进25K。P75-P25=10K，弹性适中。招聘量不大但均薪偏低，提示该岗位在样本中偏向初级。可考虑用此岗位作为校招入口，降低团队整体成本。
 
 ## 三、薪资成长性
-3-5年→5-10年涨幅达42.3%，是成长最快的阶段，建议在此阶段加大激励（期权/项目奖金）锁定核心人才。5-10年→10年以上涨幅仅8%，出现明显天花板，高阶人才需要晋升通道而非涨薪来激励。本科→硕士溢价18.5%，硕士招聘ROI较高，适合关键技术岗位。
+3-5年→5-10年涨幅达42.3%，是成长最快的阶段，建议在此阶段加大激励锁定核心人才。5-10年→10年以上涨幅仅8%，出现明显天花板，高阶人才需要晋升通道而非涨薪来激励。本科→硕士溢价18.5%，硕士招聘ROI较高，适合关键技术岗位。
 
 ## 四、招聘难度与预算分配
 优先级排序：①Python后端（招聘量大、离散度高、是核心岗位，预算必须保）→ ②数据分析师（ROI高、预算可适当放宽）→ ③产品经理（招聘量小且均薪已偏高，可观望）。注意Python后端存在"高薪低配"现象：部分公司开出30K+但只要求1-3年经验，可能是急招信号，需警惕离职率高。
 
 ## 五、决策建议
-一句话：深圳Python开发市场是典型的"高薪争夺战"，建议以P50=25.5K为基准线，核心岗位加码到P75=35K，用期权而非纯现金与BAT抢人。风险点：离散度16.8K意味着部分候选人的期望薪资可能远超市场均值，面试前务必确认期望区间。
+一句话：深圳Python开发市场是典型的"高薪争夺战"，建议以P50=25.5K为基准线，核心岗位加码到P75=35K，用股权激励而非纯现金与头部企业抢人。风险点：离散度16.8K意味着部分候选人的期望薪资可能远超市场均值，面试前务必确认期望区间。"""
 
----
-
+    # ── 示例2：制造业 · 武汉 · 机械工程师 ──
+    example_manufacturing = """
 ### 示例2：制造业 · 武汉 · 机械工程师
 
 ## 一、市场薪酬定位
@@ -239,16 +370,33 @@ def build_prompt_v2(summary: dict, df) -> str:
 优先级排序：①机械设计工程师（最大需求，保量）→ ②工艺工程师（稀缺且关键，适度加价）→ ③质检工程师（需求小、均薪低、可外包）。注意有5家公司开出6K+招3-5年经验——武汉市场存在"劣币驱逐良币"的价格竞争，建议不要参与低价竞争，用13K+拉高候选人门槛。
 
 ## 五、决策建议
-一句话：武汉机械市场是"薄利市场"而非"高利润战场"，核心策略是P50=12.3K跟住大厂，用项目成长性而非纯薪资留住3-5年经验的中坚力量。风险点：大专学历候选人占比超过60%，如果他们通过跳槽实现薪资翻倍可能触发团队内部薪资倒挂，建议定期做内部薪资审计。
+一句话：武汉机械市场是"薄利市场"而非"高利润战场"，核心策略是P50=12.3K跟住大厂，用项目成长性而非纯薪资留住3-5年经验的中坚力量。风险点：大专学历候选人占比超过60%，如果他们通过跳槽实现薪资翻倍可能触发团队内部薪资倒挂，建议定期做内部薪资审计。"""
+
+    # ── 根据行业动态排示例顺序 ──
+    tail = """
 
 ---
 
 请参照上面两个示例的质量标准来撰写当前数据的分析报告。
 要求不变：每个结论带数字依据，直接输出，总字数600-800字。"""
 
-    return base + few_shot
+    if is_internet:
+        # 互联网行业：示例1优先
+        ordered_examples = header + example_internet + "\n---" + example_manufacturing + tail
+    else:
+        # 非互联网行业：示例2（制造业）优先，动态上下文优先
+        extra_note = ""
+        if not dynamic_context:
+            extra_note = (
+                "\n**⚠️ 当前搜索行业非互联网，请以下方示例2（制造业）为主要参考模板。"
+                "示例1仅作为报告结构参考，其行业特定策略不应照搬。**\n"
+            )
+        ordered_examples = (
+            header + extra_note +
+            example_manufacturing + "\n---" + example_internet + tail
+        )
 
-    return "\n".join(lines)
+    return base + ordered_examples
 
 
 # ============ 工具定义（AI可调用搜索） ============
@@ -257,8 +405,7 @@ def _load_boss_city_names() -> set:
     """从BOSS直聘城市数据文件加载完整城市名列表"""
     import json as _json
     names = set()
-    site_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "api", "site.json.txt")
+    site_path = paths.asset("api", "site.json.txt")
     try:
         with open(site_path, "r", encoding="utf-8") as f:
             data = _json.load(f)

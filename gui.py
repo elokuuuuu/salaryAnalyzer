@@ -15,6 +15,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import matplotlib.pyplot as plt
 import pandas as pd
 
+import paths
 from models import SearchConfig
 from config import (EXPERIENCE_LEVELS, EDUCATION_LEVELS,
                     JOB_TYPES, COMPANY_SCALES, FINANCING_STAGES,
@@ -2207,12 +2208,10 @@ class SalaryInsightApp:
 
     def _clear_login(self):
         if messagebox.askyesno("确认", "清除所有平台登录状态？"):
-            zp_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                   "data", "cookies_zhaopin.json")
+            zp_file = paths.data_path("cookies_zhaopin.json")
             if os.path.exists(zp_file):
                 os.remove(zp_file)
-            boss_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                     "data", "cookies_boss.json")
+            boss_file = paths.data_path("cookies_boss.json")
             if os.path.exists(boss_file):
                 os.remove(boss_file)
             self._refresh_login_status()

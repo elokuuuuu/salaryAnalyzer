@@ -13,6 +13,8 @@ import pandas as pd
 from models import SalaryStats
 from analyzer import analyze_by_dimension
 
+import paths
+
 # ============ 字体 ============
 
 _CN_FONT = None
@@ -46,7 +48,7 @@ _DIMENSIONS = [
 # ============ 工具函数 ============
 
 def _get_output_dir() -> str:
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    d = paths.DATA_DIR
     os.makedirs(d, exist_ok=True)
     return d
 
