@@ -25,6 +25,12 @@ data/
 __pycache__/
 *.pyc
 
+# 打包/导出的大文件（__pycache__.zip 曾达 685MB）
+*.zip
+
+# 虚拟环境
+.venv/
+
 # 大二进制文件
 msedgedriver.exe
 
